@@ -240,7 +240,7 @@ impl Drop for UccEvent {
 ///
 /// Mirrors `ucc_ee_type_t` so that raw bindgen constants never appear in
 /// public signatures. Follows the same shape as the other native enums in
-/// this crate ([`crate::UccThreadMode`], [`crate::UccSyncType`]).
+/// this crate ([`crate::lib_init::UccThreadMode`], [`crate::lib_init::UccSyncType`]).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum UccEeType {
     /// CUDA stream based execution engine (`UCC_EE_CUDA_STREAM`).

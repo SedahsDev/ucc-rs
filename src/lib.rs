@@ -24,12 +24,16 @@
 //! * [`event_engine`] — Event-driven execution engine for triggered collectives.
 //! * [`status`] — Status codes and error handling (`UccError`, `UccStatus`).
 
-// Auto-generated FFI bindings from ucc.h — made public so downstream crates
-// (e.g. osu-rs) can construct OOB callback structs and access FFI constants.
+// Auto-generated FFI bindings from ucc.h — kept private so no bindgen type
+// can leak into the public API (issues #22/#23).
 mod bindings;
 
 // Re-export status types at crate root for ergonomic access
 pub use status::{check_status, UccError, UccStatus};
+
+// Re-export the native team wrappers added for issue #23 at the crate root,
+// so callers can name them without module paths or any `bindings::` type.
+pub use team::{UccOobColl, UccPostOrdering, UccTeamAttrs};
 
 // Core modules
 pub mod collective;
@@ -39,3 +43,24 @@ pub mod lib_init;
 pub mod memory;
 pub mod status;
 pub mod team;
+
+#[cfg(test)]
+mod tests {
+    //! Regression guard for issue #23: the native wrappers introduced to
+    //! replace bindgen types must be reachable at the crate root, so external
+    //! consumers never need a module path or a `bindings::` type.
+
+    #[test]
+    fn root_reexports_native_wrappers() {
+        use crate::{UccOobColl, UccPostOrdering, UccTeamAttrs};
+
+        // Value-level check on the enum replacing ucc_post_ordering_t.
+        let ordered = UccPostOrdering::Ordered;
+        assert_eq!(UccPostOrdering::from(ordered as u32), ordered);
+
+        // Type-level presence: these paths must resolve from the crate root.
+        let _: fn(UccPostOrdering) -> UccPostOrdering = |v| v;
+        let _: fn(UccOobColl) -> UccOobColl = |v| v;
+        let _: fn(UccTeamAttrs) -> UccTeamAttrs = |v| v;
+    }
+}
