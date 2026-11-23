@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Added
+- `UccPostOrdering`, `UccOobColl`, and `UccTeamAttrs` are re-exported at the crate root so callers can name the native wrappers from issue #23 without module paths (#23).
+
 ### Breaking Changes
 - `UccExecutionEngine::handle()`, `UccEvent::as_ptr()`, `UccCollective::request()`, `UccCollectiveRequest::request()`, `UccCollectiveType::as_raw()`, `DataType::as_raw()`, `UccReductionOp::as_raw()`, and `UccTeam::handle()` are now `pub(crate)` — raw access is internal only.
 - `UccExecutionEngine::set_event_raw()` and `ack_event_raw()` are now `pub(crate)` — use `set_event()` and `ack_event()` with native `UccEvent`.
