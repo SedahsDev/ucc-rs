@@ -30,7 +30,12 @@ cargo run --example lib_init_version
 
 Also: `UCC_INCLUDE_DIR` + `UCC_LIB_DIR`. Fallbacks: `/usr`, `/usr/local`, `/opt/ucc` (not home paths).
 
-See [`docs/BUILDING.md`](docs/BUILDING.md).
+### Bindings contract
+
+- Default `cargo build` never runs bindgen and never writes into `src/`: the committed `src/bindings.rs` (generated from UCC 1.9.0, exposed as `ucc::BINDINGS_UCC_VERSION`) is copied to `OUT_DIR` and compiled.
+- `UCC_GENERATE_BINDINGS=1 cargo build` regenerates into `OUT_DIR` only, failing loudly if bindgen fails; a header/sentinel version mismatch emits a warning naming both versions.
+
+See [`docs/BUILDING.md`](docs/BUILDING.md) and [`docs/BINDINGS.md`](docs/BINDINGS.md).
 
 ## Lifecycle
 
