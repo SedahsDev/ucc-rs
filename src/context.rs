@@ -238,8 +238,14 @@ impl UccContext {
 
     /// Progress the context.
     ///
-    /// Calls `ucc_context_progress` to make progress on any pending operations.
-    /// This is a blocking call that may perform network I/O.
+    /// Calls `ucc_context_progress` to make progress on any pending
+    /// operations (posted collectives, team setup/teardown). It is
+    /// non-blocking: it makes whatever progress is immediately possible and
+    /// returns. Callers waiting on a collective posted outside the blocking
+    /// helpers — e.g. `CollectiveBuilder::init`/`post` followed by a `test()`
+    /// poll loop — must call this each iteration; without it a successfully
+    /// posted collective stays `UCC_INPROGRESS` forever, because progressing
+    /// only the underlying UCX worker does not advance UCC's state machine.
     pub fn progress(&self) {
         unsafe {
             // Safety: self.inner.handle is a valid context handle.
@@ -391,7 +397,10 @@ impl UccContextParams {
     /// wrapper covers both.
     pub fn with_oob(&mut self, oob: UccOobColl) {
         self.0.oob = oob.into();
-        // UCC has no mask bit for the OOB field, so nothing else to update.
+        // UCC honors ctx_params.oob only when UCC_CONTEXT_PARAM_FIELD_OOB
+        // (UCC_BIT(2)) is set: ucc_copy_context_params gates the oob copy on
+        // that bit, so without it the callbacks are silently ignored.
+        self.0.mask |= crate::bindings::ucc_context_params_field_UCC_CONTEXT_PARAM_FIELD_OOB as u64;
     }
 }
 
@@ -399,6 +408,7 @@ impl UccContextParams {
 mod tests {
     use super::*;
     use crate::bindings::ucc_context_params_field_UCC_CONTEXT_PARAM_FIELD_ID;
+    use crate::bindings::ucc_context_params_field_UCC_CONTEXT_PARAM_FIELD_OOB;
     use static_assertions::assert_impl_all;
     use std::clone::Clone;
 
@@ -445,11 +455,42 @@ mod tests {
             oob_ep: 1,
         };
         let mut params = UccContextParams::default();
+        assert!(
+            params.0.mask & ucc_context_params_field_UCC_CONTEXT_PARAM_FIELD_OOB as u64 == 0,
+            "default params must not claim the OOB field"
+        );
         params.with_oob(oob);
         assert_eq!(params.0.oob.n_oob_eps, 4);
         assert_eq!(params.0.oob.oob_ep, 1);
         assert!(params.0.oob.req_test.is_some());
         assert!(params.0.oob.allgather.is_none());
+    }
+
+    #[test]
+    fn test_ucc_context_params_with_oob_sets_mask_bit() {
+        // UCC honors ctx_params.oob only when UCC_CONTEXT_PARAM_FIELD_OOB
+        // (UCC_BIT(2)) is set — ucc_copy_context_params gates on that bit.
+        unsafe extern "C" fn req_test(_request: *mut std::ffi::c_void) -> i32 {
+            0
+        }
+        let oob = UccOobColl {
+            allgather: None,
+            req_test: Some(req_test),
+            req_free: None,
+            coll_info: std::ptr::null_mut(),
+            n_oob_eps: 2,
+            oob_ep: 0,
+        };
+        let mut params = UccContextParams::default();
+        // Bit must NOT be set before with_oob.
+        assert!(params.0.mask & ucc_context_params_field_UCC_CONTEXT_PARAM_FIELD_OOB as u64 == 0);
+        params.with_oob(oob);
+        // Bit MUST be set after with_oob — otherwise UCC silently ignores
+        // the OOB callbacks during context creation.
+        assert!(
+            params.0.mask & ucc_context_params_field_UCC_CONTEXT_PARAM_FIELD_OOB as u64 != 0,
+            "with_oob must set UCC_CONTEXT_PARAM_FIELD_OOB"
+        );
     }
 
     #[test]
