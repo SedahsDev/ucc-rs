@@ -254,7 +254,16 @@ impl UccTeam {
     }
 
     /// Progress the context that owns this team.
-    pub(crate) fn progress(&self) {
+    ///
+    /// Pumps `ucc_context_progress` on the owning [`UccContext`], driving
+    /// pending UCC operations (posted collectives, team setup/teardown)
+    /// toward completion. Callers waiting on a collective posted outside the
+    /// blocking helpers — e.g. `CollectiveBuilder::init`/`post` followed by a
+    /// `test()` poll loop — must call this (or
+    /// [`UccContext::progress`]) each iteration: progressing only the
+    /// underlying UCX worker does not advance UCC's state machine, so a
+    /// successfully posted collective stays `UCC_INPROGRESS` forever without it.
+    pub fn progress(&self) {
         self.inner._ctx.progress();
     }
 
