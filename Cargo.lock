@@ -221,15 +221,6 @@ dependencies = [
  "bindgen",
  "libc",
  "static_assertions",
- "ucx-sys",
-]
-
-[[package]]
-name = "ucx-sys"
-version = "0.1.0"
-dependencies = [
- "bindgen",
- "bitflags",
 ]
 
 [[package]]

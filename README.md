@@ -16,7 +16,6 @@ See [`BINDINGS.md`](BINDINGS.md) for the bindings-regeneration contract.
 - Type-safe status (`UccError` / `UccStatus`), datatypes, reduction ops
 - Team convenience methods: `barrier`, `allreduce`, `allgather`, `bcast`, `reduce`
 - `CollectiveBuilder` with borrow-checked buffer slices
-- Optional `ucx-integration` feature (path dep on `ucx-sys`)
 
 ## Build
 

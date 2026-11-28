@@ -15,12 +15,8 @@ bindgen = "0.70.1"
 [dependencies]
 libc = "0.2"
 
-# Optional: integrate with ucx-rs for tl/ucp path
-ucx-sys = { path = "../ucx-rs", optional = true }
-
 [dev-dependencies]
 static_assertions = "1"
 
 [features]
 default = []
-ucx-integration = ["dep:ucx-sys"]

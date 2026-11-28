@@ -36,6 +36,7 @@
 
 ### CI
 - Build a sha256-pinned UCC 1.9.0 from source (tag-archive tarball, `actions/cache` keyed on version + hash) instead of best-effort `libucc-dev || true`; clippy and `cargo test --lib` / `--doc` are hard gates with no `|| true` / `::warning::` swallowing; CI uses committed bindings (no bindgen) and links the built libucc; an explicitly-labelled offline-bindings `cargo check` job covers the bindings-only path (#35, #62)
+- Drop the optional `ucx-sys` path dependency (`../ucx-rs`) and its `ucx-integration` feature: no code referenced it, but cargo still tried to resolve the path on every invocation, failing both CI jobs (including the offline-bindings `cargo check`) before the fmt/clippy/test gates could run; this also ends the recurring `Cargo.lock` churn noted in #66 (#67)
 
 ### Tests
 - Add edge-case tests for allgather_counts: `allgather_counts_zero_send_elems` and `allgather_counts_single_rank` (#49)
