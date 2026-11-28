@@ -16,6 +16,7 @@ use crate::bindings::{
     ucc_coll_type_t_UCC_COLL_TYPE_SCATTER, ucc_coll_type_t_UCC_COLL_TYPE_SCATTERV,
     ucc_collective_finalize, ucc_collective_init, ucc_collective_init_and_post,
     ucc_collective_post, ucc_collective_triggered_post, ucc_datatype_t,
+    ucc_dt_type_t_UCC_DATATYPE_PREDEFINED, ucc_dt_type_t_UCC_DATATYPE_SHIFT,
     ucc_error_type_t_UCC_ERR_TYPE_LOCAL, ucc_memory_type_UCC_MEMORY_TYPE_HOST, ucc_reduction_op_t,
     ucc_reduction_op_t_UCC_OP_BAND, ucc_reduction_op_t_UCC_OP_BOR, ucc_reduction_op_t_UCC_OP_BXOR,
     ucc_reduction_op_t_UCC_OP_LAND, ucc_reduction_op_t_UCC_OP_LOR, ucc_reduction_op_t_UCC_OP_LXOR,
@@ -146,8 +147,27 @@ impl DataType {
     #[allow(non_upper_case_globals)]
     pub const Uchar: Self = Self::Uint8;
 
-    /// Convert to the raw FFI type (ucc_datatype_t = u64).
+    /// Convert to the raw FFI type (`ucc_datatype_t` = u64).
+    ///
+    /// Returns the `UCC_PREDEFINED_DT(id)` encoding from
+    /// `ucc/api/ucc_def.h`: `((id << UCC_DATATYPE_SHIFT) |
+    /// UCC_DATATYPE_PREDEFINED)`. UCC decodes a datatype value by splitting
+    /// off its low `UCC_DATATYPE_CLASS_MASK` bits (the class) and shifting
+    /// the rest (the id), so passing the bare enum id is misread: id 8
+    /// (Uint64) decodes as predefined INT16 (2-byte elements), id 9
+    /// (Uint128) decodes as a user-defined GENERIC handle, and id 5 (Uint8)
+    /// has a bogus class — wrong element sizes, garbage contig sizes, and
+    /// crashes inside UCC.
     pub(crate) fn as_raw(self) -> ucc_datatype_t {
+        (self.ordinal() << ucc_dt_type_t_UCC_DATATYPE_SHIFT as ucc_datatype_t)
+            | ucc_dt_type_t_UCC_DATATYPE_PREDEFINED as ucc_datatype_t
+    }
+
+    /// The bare predefined-datatype ordinal (the `id` inside
+    /// `UCC_PREDEFINED_DT(id)`), matching the `UCC_DT_*` macro ids in
+    /// `ucc/api/ucc.h`. This is *not* a valid `ucc_datatype_t`; use
+    /// [`Self::as_raw`] for anything handed to UCC.
+    pub(crate) fn ordinal(self) -> ucc_datatype_t {
         self as ucc_datatype_t
     }
 
@@ -433,7 +453,11 @@ impl<'a> CollectiveBuilder<'a> {
         self.with_dtype_raw(datatype.as_raw() as u32)
     }
 
-    /// Set the data type from a raw UCC datatype ordinal (advanced use).
+    /// Set the data type from an already-encoded raw `ucc_datatype_t` value
+    /// (advanced use, e.g. a `UCC_PREDEFINED_DT` value obtained from UCC
+    /// itself). The value is passed through to
+    /// `ucc_coll_args.src/dst.info.datatype` verbatim; use [`Self::with_dtype`]
+    /// unless you hold a pre-encoded UCC handle.
     pub fn with_dtype_raw(mut self, dt: u32) -> Self {
         self.datatype = Some(dt);
         self
@@ -735,6 +759,9 @@ impl<'a> Drop for UccCollective<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bindings::{
+        ucc_dt_type_t_UCC_DATATYPE_CLASS_MASK, ucc_dt_type_t_UCC_DATATYPE_GENERIC,
+    };
     use crate::context::UccContext;
     use crate::lib_init::UccLib;
 
@@ -779,8 +806,89 @@ mod tests {
             (DataType::Float128Complex, 17, 32),
         ];
         for (datatype, ordinal, size) in expected {
-            assert_eq!(datatype.as_raw(), ordinal);
+            // Bare ordinal matches the UCC_DT_* macro ids in ucc/api/ucc.h...
+            assert_eq!(datatype.ordinal(), ordinal);
+            // ...and the raw value UCC receives is the UCC_PREDEFINED_DT
+            // encoding of that id, per ucc/api/ucc_def.h.
+            assert_eq!(datatype.as_raw(), predefined_dt_encoding(ordinal));
             assert_eq!(datatype.size_in_bytes(), size);
+        }
+    }
+
+    /// `UCC_PREDEFINED_DT(_id)` from ucc/api/ucc_def.h, computed from the
+    /// bindgen-generated class/shift constants so the encoding is cross-checked
+    /// against the committed bindings rather than hard-coded bits here.
+    fn predefined_dt_encoding(id: u64) -> ucc_datatype_t {
+        (id << ucc_dt_type_t_UCC_DATATYPE_SHIFT as ucc_datatype_t)
+            | ucc_dt_type_t_UCC_DATATYPE_PREDEFINED as ucc_datatype_t
+    }
+
+    #[test]
+    fn datatype_as_raw_uses_predefined_dt_encoding() {
+        // Representative set: ids 5 (UCC_DT_UINT8), 8 (UCC_DT_UINT64),
+        // 2 (UCC_DT_INT32), 12 (UCC_DT_FLOAT64), 0 (UCC_DT_INT8),
+        // 15 (UCC_DT_FLOAT32_COMPLEX) per the UCC 1.9.0 header enum order.
+        let cases = [
+            (DataType::Int8, 0u64),
+            (DataType::Uint8, 5),
+            (DataType::Int32, 2),
+            (DataType::Uint64, 8),
+            (DataType::Float64, 12),
+            (DataType::Float32Complex, 15),
+        ];
+        for (datatype, id) in cases {
+            assert_eq!(datatype.as_raw(), predefined_dt_encoding(id));
+        }
+        // The bug this fixes: the raw value must not be the bare id.
+        assert_ne!(DataType::Uint64.as_raw(), 8);
+        assert_eq!(DataType::Uint64.as_raw(), 8 << 3);
+        assert_eq!(
+            DataType::Uint64.as_raw(),
+            8u64 << ucc_dt_type_t_UCC_DATATYPE_SHIFT
+        );
+    }
+
+    #[test]
+    fn datatype_encoding_classifies_as_predefined_not_generic() {
+        // UCC distinguishes predefined from user-defined (generic) datatypes
+        // purely via the low UCC_DATATYPE_CLASS_MASK bits: every encoded
+        // predefined value must have the PREDEFINED class and must NOT carry
+        // the GENERIC bit, so a raw user-defined handle (which does) can never
+        // collide with a predefined one.
+        for datatype in [
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::Int128,
+            DataType::Uint8,
+            DataType::Uint16,
+            DataType::Uint32,
+            DataType::Uint64,
+            DataType::Uint128,
+            DataType::Float16,
+            DataType::Float32,
+            DataType::Float64,
+            DataType::BFloat16,
+            DataType::Float128,
+            DataType::Float32Complex,
+            DataType::Float64Complex,
+            DataType::Float128Complex,
+        ] {
+            let raw = datatype.as_raw();
+            assert_eq!(
+                raw & ucc_dt_type_t_UCC_DATATYPE_CLASS_MASK as ucc_datatype_t,
+                ucc_dt_type_t_UCC_DATATYPE_PREDEFINED as ucc_datatype_t
+            );
+            assert_eq!(
+                raw & ucc_dt_type_t_UCC_DATATYPE_GENERIC as ucc_datatype_t,
+                0
+            );
+            // The id must round-trip back out of the encoding.
+            assert_eq!(
+                raw >> ucc_dt_type_t_UCC_DATATYPE_SHIFT as ucc_datatype_t,
+                datatype.ordinal()
+            );
         }
     }
 
@@ -790,9 +898,23 @@ mod tests {
             .with_dtype(DataType::Float64)
             .datatype;
         let raw = CollectiveBuilder::new(UccCollectiveType::Allreduce)
-            .with_dtype_raw(12)
+            .with_dtype_raw(DataType::Float64.as_raw() as u32)
             .datatype;
         assert_eq!(typed, raw);
+        // The stored value flows verbatim into ucc_coll_args.info.datatype.
+        let src = [0u8; 8];
+        let mut dst = [0u8; 8];
+        let args = CollectiveBuilder::new(UccCollectiveType::Allreduce)
+            .with_dtype(DataType::Float64)
+            .with_src(&src)
+            .with_dst(&mut dst)
+            .build_args()
+            .unwrap();
+        // SAFETY: build_args fully initializes both operands' union fields.
+        unsafe {
+            assert_eq!(args.src.info.datatype, DataType::Float64.as_raw());
+            assert_eq!(args.dst.info.datatype, DataType::Float64.as_raw());
+        }
     }
 
     #[test]
