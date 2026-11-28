@@ -38,13 +38,31 @@ The build script also searches `/usr`, `/usr/local`, and `/opt/ucc` when no expl
 
 ## Offline and pre-generated bindings
 
-To build without running bindgen, use the committed bindings:
+The committed `src/bindings.rs` **is the default compile path**: a normal `cargo build` never runs bindgen and never writes anything into `src/`. The build script copies the committed bindings into `OUT_DIR` and compiles against them, so builds work without `libclang` or UCC headers present.
+
+`UCC_USE_PREGENERATED_BINDINGS=1` is kept as a no-op alias of this default for compatibility with existing build environments and can be removed.
+
+## Opt-in bindings regeneration
+
+To regenerate the bindings (e.g. after a UCC header change), opt in explicitly:
 
 ```bash
-UCC_USE_PREGENERATED_BINDINGS=1 cargo build
+UCC_GENERATE_BINDINGS=1 cargo build
 ```
 
-When intentionally refreshing those bindings after a UCC header change, set `UCC_UPDATE_COMMITTED_BINDINGS=1`. Review generated changes carefully and commit them only when intentional.
+With `UCC_GENERATE_BINDINGS=1`:
+
+- bindgen emits into `OUT_DIR` only — the committed `src/bindings.rs` is never modified;
+- the build is strict: if bindgen fails, the build fails loudly (no silent fallback to the committed bindings);
+- if the discovered headers' UCC version differs from the bindings version sentinel, a loud warning names both versions and the OUT_DIR bindings are flagged as not being the committed baseline.
+
+To adopt regenerated bindings, copy `OUT_DIR`'s `bindings.rs` to `src/bindings.rs`, update the `BINDINGS_UCC_VERSION` sentinel in `build.rs` to match, and commit both together.
+
+## Version sentinel
+
+`BINDINGS_UCC_VERSION` in `build.rs` records the UCC version the committed bindings were generated from (currently `1.9.0`). It is exposed as `ucc::BINDINGS_UCC_VERSION`, and both the build script and a unit test (`bindings_version_tests`) check it against the `UCC_VERSION_STRING` embedded in the committed bindings.
+
+When building against a UCC installation whose headers report a different version, the build emits a non-fatal mismatch warning (ABI/linking risk); see `docs/BINDINGS.md`.
 
 ## Tests
 
