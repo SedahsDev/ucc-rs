@@ -11,8 +11,23 @@ env:
 
 jobs:
   tier0:
-    name: Tier 0 (fmt / clippy / unit tests)
+    name: Tier 0 (fmt / clippy / test — UCC 1.9.0 built from source)
     runs-on: ubuntu-24.04
+    env:
+      # UCC 1.9.0 is the committed-bindings baseline (UCC_VERSION_STRING in
+      # src/bindings.rs); CI must link exactly this version, not whatever a
+      # distro package provides (Ubuntu ships no libucc-dev at all).
+      # openucx publishes no release-tarball assets, so the auto-generated
+      # tag archive is pinned by sha256 instead.
+      UCC_VER: 1.9.0
+      UCC_SHA256: 88f9d6049f80b7215cc21e2c1be04bab8bf5cc8aac39fa42d1927995b0f8fb4a
+      # Bump when the build commands below change, so a stale install is
+      # never restored from the cache.
+      UCC_BUILD_REV: 1
+      # CI uses the committed src/bindings.rs — bindgen never runs here
+      # (there is no UCC_GENERATE_BINDINGS / regeneration in CI). CI links
+      # the real libucc built above against those committed bindings.
+      UCC_USE_PREGENERATED_BINDINGS: 1
     steps:
       - uses: actions/checkout@v4
 
@@ -21,33 +36,90 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      # libucx-dev satisfies UCC's mandatory UCX dependency (>= 1.11;
+      # Ubuntu 24.04 ships 1.16). No libucc-dev: CI builds UCC itself.
+      # autoconf/automake/libtool: the tag archive is a raw source tree,
+      # autogen.sh produces ./configure. UCC's configure has no
+      # --without-knem/--without-xpmem (those are UCX flags); UCX is
+      # auto-detected from libucx-dev.
       - name: Install build deps
         run: |
           sudo apt-get update
-          # UCC is often not in default Ubuntu repos; install UCX + clang for bindgen.
-          # Offline bindings allow compile if libucc is missing at test time for pure unit tests.
-          sudo apt-get install -y libucx-dev libclang-dev pkg-config || true
-          # Best-effort UCC package names (may no-op)
-          sudo apt-get install -y libucc-dev || true
+          sudo apt-get install -y build-essential wget pkg-config \
+            libucx-dev autoconf automake libtool
+
+      - name: Cache UCC ${{ env.UCC_VER }}
+        id: ucc-cache
+        uses: actions/cache@v4
+        with:
+          path: ucc-${{ env.UCC_VER }}
+          key: ucc-${{ runner.os }}-${{ runner.arch }}-${{ env.UCC_VER }}-${{ env.UCC_SHA256 }}-rev${{ env.UCC_BUILD_REV }}
+
+      - name: Build UCC ${{ env.UCC_VER }} from source (cache miss)
+        if: steps.ucc-cache.outputs.cache-hit != 'true'
+        shell: bash -eo pipefail {0}
+        run: |
+          cd /tmp
+          wget -q "https://github.com/openucx/ucc/archive/refs/tags/v${UCC_VER}.tar.gz" -O "ucc-${UCC_VER}.tar.gz"
+          echo "${UCC_SHA256}  ucc-${UCC_VER}.tar.gz" | sha256sum -c -
+          tar -xzf "ucc-${UCC_VER}.tar.gz"
+          cd "ucc-${UCC_VER}"
+          ./autogen.sh
+          ./configure --prefix="$GITHUB_WORKSPACE/ucc-${UCC_VER}"
+          make -j"$(nproc)"
+          make install
+
+      # build.rs resolves UCC_PREFIX first (then UCC_INCLUDE_DIR +
+      # UCC_LIB_DIR); the explicit pair is belt-and-braces for any step
+      # that reads them directly.
+      - name: Set UCC env to the built ${{ env.UCC_VER }}
+        run: |
+          echo "UCC_PREFIX=$GITHUB_WORKSPACE/ucc-${UCC_VER}" >> "$GITHUB_ENV"
+          echo "UCC_INCLUDE_DIR=$GITHUB_WORKSPACE/ucc-${UCC_VER}/include" >> "$GITHUB_ENV"
+          echo "UCC_LIB_DIR=$GITHUB_WORKSPACE/ucc-${UCC_VER}/lib" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/ucc-${UCC_VER}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+
+      # Fail fast if the restored or built install is not the pinned version.
+      - name: Check the UCC version
+        shell: bash -eo pipefail {0}
+        run: |
+          "$UCC_PREFIX/bin/ucc_info" -v | tee /tmp/ucc_info.txt
+          grep -q "UCC version=${UCC_VER}" /tmp/ucc_info.txt
 
       - name: fmt
         run: cargo fmt --all -- --check
 
-      - name: clippy (allow link failures without libucc)
-        run: |
-          if pkg-config --exists ucc 2>/dev/null || ldconfig -p | grep -q libucc; then
-            cargo clippy --all-targets -- -D warnings
-          else
-            echo "libucc not found — running clippy may still use offline bindings + fail link"
-            cargo clippy --all-targets -- -D warnings || \
-              echo "::warning::clippy/link skipped or partial without libucc"
-          fi
+      # Hard gates: a clippy or link failure fails the job; nothing is
+      # swallowed or downgraded to a warning.
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
 
-      - name: test (unit only if linked)
+      - name: test (unit)
+        run: cargo test --lib
+
+      - name: test (doc)
+        run: cargo test --doc
+
+      # End to end: the binary links the built libucc 1.9.0 (rpath from
+      # build.rs) and the library initializes.
+      - name: example (link + init against built UCC)
+        shell: bash -eo pipefail {0}
         run: |
-          if ldconfig -p | grep -q libucc; then
-            cargo test
-          else
-            cargo test --lib || cargo test status 2>/dev/null || true
-            echo "::warning::full ucc tests need libucc; offline unit subset only"
-          fi
+          cargo run --example lib_init_version | tee /tmp/lib_init_version.out
+          grep -q "UCC version ${UCC_VER}" /tmp/lib_init_version.out
+
+  offline-bindings:
+    name: Offline bindings check (no libucc — committed src/bindings.rs only)
+    runs-on: ubuntu-24.04
+    env:
+      UCC_USE_PREGENERATED_BINDINGS: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      # Nothing UCC-related is installed in this job: it proves the crate
+      # compiles (no link) from the committed bindings alone.
+      - name: check (committed bindings, no UCC headers or libs)
+        run: cargo check --all-targets
