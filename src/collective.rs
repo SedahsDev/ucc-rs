@@ -4,22 +4,24 @@
 //! operations (allreduce, broadcast, allgather, reduce, barrier, etc.).
 
 use crate::bindings::{
-    ucc_coll_args, ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE, ucc_coll_callback,
-    ucc_coll_id_t, ucc_coll_req_h, ucc_coll_type_t, ucc_coll_type_t_UCC_COLL_TYPE_ALLGATHER,
-    ucc_coll_type_t_UCC_COLL_TYPE_ALLREDUCE, ucc_coll_type_t_UCC_COLL_TYPE_ALLTOALL,
-    ucc_coll_type_t_UCC_COLL_TYPE_ALLTOALLV, ucc_coll_type_t_UCC_COLL_TYPE_BARRIER,
-    ucc_coll_type_t_UCC_COLL_TYPE_BCAST, ucc_coll_type_t_UCC_COLL_TYPE_FANIN,
-    ucc_coll_type_t_UCC_COLL_TYPE_FANOUT, ucc_coll_type_t_UCC_COLL_TYPE_GATHER,
-    ucc_coll_type_t_UCC_COLL_TYPE_GATHERV, ucc_coll_type_t_UCC_COLL_TYPE_REDUCE,
-    ucc_coll_type_t_UCC_COLL_TYPE_REDUCE_SCATTER, ucc_coll_type_t_UCC_COLL_TYPE_SCATTER,
-    ucc_coll_type_t_UCC_COLL_TYPE_SCATTERV, ucc_collective_finalize, ucc_collective_init,
-    ucc_collective_init_and_post, ucc_collective_post, ucc_collective_triggered_post,
-    ucc_datatype_t, ucc_error_type_t_UCC_ERR_TYPE_LOCAL, ucc_memory_type_UCC_MEMORY_TYPE_HOST,
-    ucc_reduction_op_t, ucc_reduction_op_t_UCC_OP_BAND, ucc_reduction_op_t_UCC_OP_BOR,
-    ucc_reduction_op_t_UCC_OP_BXOR, ucc_reduction_op_t_UCC_OP_LAND, ucc_reduction_op_t_UCC_OP_LOR,
-    ucc_reduction_op_t_UCC_OP_LXOR, ucc_reduction_op_t_UCC_OP_MAX, ucc_reduction_op_t_UCC_OP_MIN,
-    ucc_reduction_op_t_UCC_OP_PROD, ucc_reduction_op_t_UCC_OP_SUM, ucc_status_t,
-    ucc_status_t_UCC_INPROGRESS, ucc_status_t_UCC_OK, ucc_status_t_UCC_OPERATION_INITIALIZED,
+    ucc_coll_args, ucc_coll_args_field_UCC_COLL_ARGS_FIELD_FLAGS,
+    ucc_coll_args_field_UCC_COLL_ARGS_FIELD_TAG, ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE,
+    ucc_coll_callback, ucc_coll_id_t, ucc_coll_req_h, ucc_coll_type_t,
+    ucc_coll_type_t_UCC_COLL_TYPE_ALLGATHER, ucc_coll_type_t_UCC_COLL_TYPE_ALLREDUCE,
+    ucc_coll_type_t_UCC_COLL_TYPE_ALLTOALL, ucc_coll_type_t_UCC_COLL_TYPE_ALLTOALLV,
+    ucc_coll_type_t_UCC_COLL_TYPE_BARRIER, ucc_coll_type_t_UCC_COLL_TYPE_BCAST,
+    ucc_coll_type_t_UCC_COLL_TYPE_FANIN, ucc_coll_type_t_UCC_COLL_TYPE_FANOUT,
+    ucc_coll_type_t_UCC_COLL_TYPE_GATHER, ucc_coll_type_t_UCC_COLL_TYPE_GATHERV,
+    ucc_coll_type_t_UCC_COLL_TYPE_REDUCE, ucc_coll_type_t_UCC_COLL_TYPE_REDUCE_SCATTER,
+    ucc_coll_type_t_UCC_COLL_TYPE_SCATTER, ucc_coll_type_t_UCC_COLL_TYPE_SCATTERV,
+    ucc_collective_finalize, ucc_collective_init, ucc_collective_init_and_post,
+    ucc_collective_post, ucc_collective_triggered_post, ucc_datatype_t,
+    ucc_error_type_t_UCC_ERR_TYPE_LOCAL, ucc_memory_type_UCC_MEMORY_TYPE_HOST, ucc_reduction_op_t,
+    ucc_reduction_op_t_UCC_OP_BAND, ucc_reduction_op_t_UCC_OP_BOR, ucc_reduction_op_t_UCC_OP_BXOR,
+    ucc_reduction_op_t_UCC_OP_LAND, ucc_reduction_op_t_UCC_OP_LOR, ucc_reduction_op_t_UCC_OP_LXOR,
+    ucc_reduction_op_t_UCC_OP_MAX, ucc_reduction_op_t_UCC_OP_MIN, ucc_reduction_op_t_UCC_OP_PROD,
+    ucc_reduction_op_t_UCC_OP_SUM, ucc_status_t, ucc_status_t_UCC_INPROGRESS, ucc_status_t_UCC_OK,
+    ucc_status_t_UCC_OPERATION_INITIALIZED,
 };
 use crate::status::{check_status, UccError, UccStatus};
 use crate::team::UccTeam;
@@ -539,6 +541,17 @@ impl<'a> CollectiveBuilder<'a> {
         args.root = self.root.unwrap_or(0);
         args.tag = self.tag.unwrap_or(0) as ucc_coll_id_t;
         args.flags = self.flags;
+        // UCC 1.9.0 memcpys the args, then forces flags to 0 and copies them
+        // back only when mask & UCC_COLL_ARGS_FIELD_FLAGS; the user tag is
+        // honored only when mask & UCC_COLL_ARGS_FIELD_TAG (otherwise a
+        // sequence number is substituted). Without these bits, with_inplace /
+        // with_tag settings are silently stripped by ucc_collective_init.
+        if self.flags != 0 {
+            args.mask |= ucc_coll_args_field_UCC_COLL_ARGS_FIELD_FLAGS as u64;
+        }
+        if self.tag.is_some() {
+            args.mask |= ucc_coll_args_field_UCC_COLL_ARGS_FIELD_TAG as u64;
+        }
         args.error_type = ucc_error_type_t_UCC_ERR_TYPE_LOCAL;
         args.cb = ucc_coll_callback {
             cb: None,
@@ -791,6 +804,57 @@ mod tests {
             .unwrap();
         assert_ne!(
             args.flags & ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE as u64,
+            0
+        );
+        // ucc_collective_init copies flags back only through this mask bit;
+        // without it UCC strips the IN_PLACE flag and UCC_IS_INPLACE() lies.
+        assert_ne!(
+            args.mask & ucc_coll_args_field_UCC_COLL_ARGS_FIELD_FLAGS as u64,
+            0
+        );
+    }
+
+    #[test]
+    fn tag_builder_sets_tag_mask_bit() {
+        let src = [0u8; 4];
+        let mut dst = [0u8; 4];
+        let args = CollectiveBuilder::new(UccCollectiveType::Allreduce)
+            .with_src(&src)
+            .with_dst(&mut dst)
+            .with_count(1)
+            .with_tag(42)
+            .build_args()
+            .unwrap();
+        assert_ne!(args.tag, 0);
+        // tl_ucp honors the user tag only when this bit is set; otherwise it
+        // substitutes a sequence number and cross-matching breaks.
+        assert_ne!(
+            args.mask & ucc_coll_args_field_UCC_COLL_ARGS_FIELD_TAG as u64,
+            0
+        );
+        // Flags untouched -> no FLAGS bit.
+        assert_eq!(
+            args.mask & ucc_coll_args_field_UCC_COLL_ARGS_FIELD_FLAGS as u64,
+            0
+        );
+    }
+
+    #[test]
+    fn plain_builder_leaves_flags_and_tag_mask_zero() {
+        let src = [0u8; 4];
+        let mut dst = [0u8; 4];
+        let args = CollectiveBuilder::new(UccCollectiveType::Allreduce)
+            .with_src(&src)
+            .with_dst(&mut dst)
+            .with_count(1)
+            .build_args()
+            .unwrap();
+        assert_eq!(args.flags, 0);
+        assert_eq!(args.tag, 0);
+        assert_eq!(
+            args.mask
+                & (ucc_coll_args_field_UCC_COLL_ARGS_FIELD_FLAGS
+                    | ucc_coll_args_field_UCC_COLL_ARGS_FIELD_TAG) as u64,
             0
         );
     }
