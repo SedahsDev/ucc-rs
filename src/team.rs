@@ -254,7 +254,16 @@ impl UccTeam {
     }
 
     /// Progress the context that owns this team.
-    pub(crate) fn progress(&self) {
+    ///
+    /// Pumps `ucc_context_progress` on the owning [`UccContext`], driving
+    /// pending UCC operations (posted collectives, team setup/teardown)
+    /// toward completion. Callers waiting on a collective posted outside the
+    /// blocking helpers — e.g. `CollectiveBuilder::init`/`post` followed by a
+    /// `test()` poll loop — must call this (or
+    /// [`UccContext::progress`]) each iteration: progressing only the
+    /// underlying UCX worker does not advance UCC's state machine, so a
+    /// successfully posted collective stays `UCC_INPROGRESS` forever without it.
+    pub fn progress(&self) {
         self.inner._ctx.progress();
     }
 
@@ -389,6 +398,9 @@ impl UccTeam {
         args.root = 0;
         args.tag = 0 as ucc_coll_id_t;
         args.flags = crate::bindings::ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE as u64;
+        // IN_PLACE is only honored when UCC_COLL_ARGS_FIELD_FLAGS is set:
+        // ucc_collective_init strips flags from a mask-less args struct.
+        args.mask |= crate::bindings::ucc_coll_args_field_UCC_COLL_ARGS_FIELD_FLAGS as u64;
         args.error_type = ucc_error_type_t_UCC_ERR_TYPE_LOCAL;
         args.cb = ucc_coll_callback {
             cb: None,

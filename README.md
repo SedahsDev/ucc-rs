@@ -106,7 +106,9 @@ fn example(team: &UccTeam) -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
         if coll.is_in_progress() {
-            // Still running, continue polling
+            // Drive UCC's state machine — without progress() a posted
+            // collective never completes. Then continue polling.
+            team.progress();
             std::thread::sleep(std::time::Duration::from_millis(1));
             continue;
         }
