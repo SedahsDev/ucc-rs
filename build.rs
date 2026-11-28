@@ -109,6 +109,27 @@ fn check_header_version(include_dir: &Path) -> Option<String> {
     Some(version)
 }
 
+/// Bindgen emits inner attributes (`#![allow(...)]`) at the top of its
+/// output, but `include!` cannot carry inner attributes when the file is
+/// included inside a module block. Strip them from the OUT_DIR copy — the
+/// equivalent outer `#[allow(...)]`s live on the `mod bindings` declaration
+/// in `src/lib.rs`, which is the only compile input (#26).
+fn strip_inner_attrs(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with("#!["))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+/// Write the OUT_DIR compile input (#26): strip bindgen's inner attributes
+/// and write the result to `$OUT_DIR/bindings.rs`. Both the committed-copy
+/// and regenerated paths go through here.
+fn write_bindings_out(text: &str, out_path: &Path) {
+    std::fs::write(out_path, strip_inner_attrs(text))
+        .unwrap_or_else(|e| panic!("Failed to write bindings to OUT_DIR: {e}"));
+}
+
 fn main() {
     let (include_dir, lib_dir) = discover_ucc();
 
@@ -147,8 +168,9 @@ fn main() {
         // truth. Copy it into OUT_DIR and compile against it — bindgen never
         // runs and nothing in src/ is ever written.
         check_header_version(&include_dir);
-        std::fs::copy(&src_path, &out_path)
-            .unwrap_or_else(|e| panic!("Failed to copy committed src/bindings.rs to OUT_DIR: {e}"));
+        let committed = std::fs::read_to_string(&src_path)
+            .unwrap_or_else(|e| panic!("Failed to read committed src/bindings.rs: {e}"));
+        write_bindings_out(&committed, &out_path);
         println!(
             "cargo:warning=using committed src/bindings.rs (generated from UCC {BINDINGS_UCC_VERSION}); set UCC_GENERATE_BINDINGS=1 to regenerate"
         );
@@ -205,6 +227,11 @@ fn main() {
     bindings
         .write_to_file(&out_path)
         .expect("Failed to write bindings to OUT_DIR");
+    // include! cannot carry inner attributes: strip the ones bindgen emitted
+    // at the top of the file so the OUT_DIR copy is includable (#26).
+    let generated = std::fs::read_to_string(&out_path)
+        .expect("Failed to read back generated bindings from OUT_DIR");
+    write_bindings_out(&generated, &out_path);
     println!(
         "cargo:warning=bindgen succeeded — fresh bindings written to OUT_DIR only (src/ untouched)"
     );

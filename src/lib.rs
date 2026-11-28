@@ -24,9 +24,29 @@
 //! * [`event_engine`] — Event-driven execution engine for triggered collectives.
 //! * [`status`] — Status codes and error handling (`UccError`, `UccStatus`).
 
-// Auto-generated FFI bindings from ucc.h — made public so downstream crates
-// (e.g. osu-rs) can construct OOB callback structs and access FFI constants.
-mod bindings;
+// Auto-generated FFI bindings from ucc.h (#26, #33): build.rs ALWAYS writes
+// the compile input to `$OUT_DIR/bindings.rs` — either a copy of the
+// committed `src/bindings.rs` baseline (default) or fresh bindgen output
+// (`UCC_GENERATE_BINDINGS=1`) — and the module below compiles ONLY that
+// OUT_DIR copy. `src/bindings.rs` itself is never a direct compile input.
+//
+// Bindings stay crate-private per the #54 downstream migration: downstream
+// crates access FFI types through the safe wrappers re-exported by the
+// modules below.
+//
+// The `allow`s mirror the inner attributes bindgen writes at the top of its
+// output (build.rs strips them from the OUT_DIR copy because `include!`
+// cannot carry inner attributes).
+#[allow(non_upper_case_globals)]
+#[allow(non_camel_case_types)]
+#[allow(non_snake_case)]
+#[allow(dead_code)]
+#[allow(clippy::all)]
+#[allow(unused_unsafe)]
+#[allow(unnecessary_transmutes)]
+mod bindings {
+    include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+}
 
 // Re-export status types at crate root for ergonomic access
 pub use status::{check_status, UccError, UccStatus};
