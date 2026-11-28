@@ -4,9 +4,11 @@ Safe Rust bindings for [UCC](https://github.com/openucx/ucc) (Unified Collective
 
 ## UCC Version Requirements
 
-This crate supports UCC versions >= 1.4.4 and < 1.9.
+**UCC 1.9.0** is the supported version: it is the bindings baseline (`src/bindings.rs` was generated against the UCC 1.9.0 headers — `UCC_VERSION_STRING = "1.9.0"`), and it is the version CI builds from a sha256-pinned source tarball, links, and tests against (see [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
-The bindings in `src/bindings.rs` were generated against UCC 1.9.0 headers. `wrapper.h` includes `<ucc/api/ucc.h>` as the C API entry point.
+`wrapper.h` includes `<ucc/api/ucc.h>` (which in turn includes `ucc/api/ucc_def.h`) as the C API entry point for bindgen.
+
+See [`BINDINGS.md`](BINDINGS.md) for the bindings-regeneration contract.
 
 ## Features
 
