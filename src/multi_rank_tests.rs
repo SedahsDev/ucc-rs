@@ -4,7 +4,7 @@
 //! bootstrap data through files, so no launcher is needed.
 
 use crate::collective::{
-    CollectiveBuilder, DataType, UccCollectiveRequest, UccCollectiveType, UccReductionOp,
+    Buffers, CollectiveBuilder, DataType, UccCollective, UccCollectiveType, UccReductionOp,
 };
 use crate::context::UccContext;
 use crate::lib_init::UccLib;
@@ -159,13 +159,14 @@ fn poll(ctx: &UccContext, test: impl Fn() -> Result<bool, UccStatus>) {
     }
 }
 
-fn wait(ctx: &UccContext, request: Result<UccCollectiveRequest<'_>, UccStatus>) {
-    let request = request.unwrap();
-    poll(ctx, || request.test());
+fn wait(ctx: &UccContext, collective: Result<UccCollective, UccStatus>) -> Buffers {
+    let collective = collective.unwrap();
+    poll(ctx, || collective.test());
+    collective.finalize().unwrap()
 }
 
-fn refused(request: Result<UccCollectiveRequest<'_>, UccStatus>) -> bool {
-    matches!(request, Err(UccStatus::Known(UccError::ErrInvalidParam)))
+fn refused(collective: Result<UccCollective, UccStatus>) -> bool {
+    collective.err() == Some(UccStatus::Known(UccError::ErrInvalidParam))
 }
 
 fn run_rank(rank: usize, size: usize, dir: PathBuf) {
@@ -176,12 +177,15 @@ fn run_rank(rank: usize, size: usize, dir: PathBuf) {
         round: Cell::new(0),
     };
     let ctx = UccContext::new(UccLib::init().unwrap()).unwrap();
-    let mut params = UccTeamParams::default();
-    params.with_team_size(size as u64).with_ep(rank as u64);
-    if size > 1 {
-        params.with_oob(oob.descriptor());
-    }
-    let team = UccTeam::with_params(ctx.clone(), params).unwrap();
+    let new_team = || {
+        let mut params = UccTeamParams::default();
+        params.with_team_size(size as u64).with_ep(rank as u64);
+        if size > 1 {
+            params.with_oob(oob.descriptor());
+        }
+        UccTeam::with_params(ctx.clone(), params).unwrap()
+    };
+    let team = new_team();
     assert_eq!(team.size().unwrap() as usize, size);
     assert_eq!(team.ep().unwrap() as usize, rank);
 
@@ -195,52 +199,46 @@ fn run_rank(rank: usize, size: usize, dir: PathBuf) {
 
     wait(&ctx, team.barrier());
 
-    let mut buf = send.clone();
-    wait(&ctx, team.allreduce(&mut buf, int, sum));
-    assert_eq!(ints(&buf), [rank_sum, rank_sum + 10 * n]);
+    let sums = wait(&ctx, team.allreduce(send.clone(), int, sum)).dst;
+    assert_eq!(ints(&sums), [rank_sum, rank_sum + 10 * n]);
 
-    let mut buf = bytes(&[if is_root { 77 } else { 0 }; 3]);
-    wait(&ctx, team.bcast(&mut buf, int, root));
-    assert_eq!(ints(&buf), [77; 3]);
+    let buf = bytes(&[if is_root { 77 } else { 0 }; 3]);
+    assert_eq!(ints(&wait(&ctx, team.bcast(buf, int, root)).dst), [77; 3]);
 
     let in_rank_order: Vec<i32> = (0..n).flat_map(|r| [r, r + 10]).collect();
-    let mut recv = vec![0; send.len() * size];
-    wait(&ctx, team.allgather(&send, &mut recv, int));
-    assert_eq!(ints(&recv), in_rank_order);
+    let all = vec![0; send.len() * size];
+    let gathered = wait(&ctx, team.allgather(send.clone(), all.clone(), int));
+    assert_eq!(ints(&gathered.dst), in_rank_order);
+    assert_eq!(gathered.src, send);
 
     // Rooted operations: only the root needs a receive buffer.
-    let mut recv = vec![0; if is_root { send.len() } else { 0 }];
-    wait(&ctx, team.reduce(&send, &mut recv, int, sum, root));
+    let recv = vec![0; if is_root { send.len() } else { 0 }];
+    let reduced = wait(&ctx, team.reduce(send.clone(), recv, int, sum, root)).dst;
+    let recv = vec![0; if is_root { send.len() * size } else { 0 }];
+    let gathered = wait(&ctx, team.gather(send.clone(), recv, int, root)).dst;
     if is_root {
-        assert_eq!(ints(&recv), [rank_sum, rank_sum + 10 * n]);
-    }
-    let mut recv = vec![0; if is_root { send.len() * size } else { 0 }];
-    wait(&ctx, team.gather(&send, &mut recv, int, root));
-    if is_root {
-        assert_eq!(ints(&recv), in_rank_order);
+        assert_eq!(ints(&reduced), [rank_sum, rank_sum + 10 * n]);
+        assert_eq!(ints(&gathered), in_rank_order);
     }
 
     // Element `to` of rank `from` is `10 * from + to`.
     let row = bytes(&(0..n).map(|to| 10 * me + to).collect::<Vec<_>>());
-    let mut recv = vec![0; row.len()];
-    wait(&ctx, team.alltoall(&row, &mut recv, int));
     let column: Vec<i32> = (0..n).map(|from| 10 * from + me).collect();
+    let recv = wait(&ctx, team.alltoall(row.clone(), vec![0; row.len()], int)).dst;
     assert_eq!(ints(&recv), column);
 
-    let mut recv = vec![0; 4];
-    wait(&ctx, team.reduce_scatter(&row, &mut recv, int, sum));
+    let recv = wait(&ctx, team.reduce_scatter(row, vec![0; 4], int, sum)).dst;
     assert_eq!(ints(&recv), [10 * rank_sum + n * me]);
 
     // UCC 1.9.0 has no host scatter. If a later UCC does, check its result.
-    let source = bytes(&(0..n).map(|r| r + 100).collect::<Vec<_>>());
-    let source = if is_root { &source[..] } else { &[] };
-    let mut recv = vec![0; 4];
-    match team.scatter(source, &mut recv, int, root) {
+    let source = if is_root {
+        bytes(&(0..n).map(|r| r + 100).collect::<Vec<_>>())
+    } else {
+        vec![]
+    };
+    match team.scatter(source, vec![0; 4], int, root) {
         Err(UccStatus::Known(UccError::ErrNotSupported)) => {}
-        request => {
-            wait(&ctx, request);
-            assert_eq!(ints(&recv), [me + 100]);
-        }
+        scattered => assert_eq!(ints(&wait(&ctx, scattered).dst), [me + 100]),
     }
 
     builder_collectives(&ctx, &team, me, n);
@@ -248,28 +246,81 @@ fn run_rank(rank: usize, size: usize, dir: PathBuf) {
     // Undersized buffers and bad roots are refused before UCC sees them, on
     // this rank as root so that no other rank has to take part.
     let own = rank as u32;
-    let short = &mut vec![0; send.len() * size - 1][..];
-    assert!(refused(team.gather(&send, short, int, own)));
-    assert!(refused(team.allgather(&send, short, int)));
-    assert!(refused(team.scatter(short, &mut [0; 8], int, own)));
-    assert!(refused(team.reduce_scatter(short, &mut [0; 8], int, sum)));
-    let short = &mut [0; 7][..];
-    assert!(refused(team.reduce(&send, short, int, sum, own)));
-    assert!(refused(team.alltoall(
-        &vec![0; 8 * size],
-        &mut vec![0; 8 * size - 1],
-        int
-    )));
+    let short = || vec![0; send.len() * size - 1];
+    let send = || send.clone();
+    assert!(refused(team.gather(send(), short(), int, own)));
+    assert!(refused(team.allgather(send(), short(), int)));
+    assert!(refused(team.scatter(short(), vec![0; 8], int, own)));
+    assert!(refused(team.reduce_scatter(short(), vec![0; 8], int, sum)));
+    assert!(refused(team.reduce(send(), vec![0; 7], int, sum, own)));
+    let row = vec![0; 8 * size];
+    let short = vec![0; 8 * size - 1];
+    assert!(refused(team.alltoall(row, short, int)));
     if size > 1 {
         let uneven = vec![0; 4 * (size + 1)];
-        assert!(refused(team.alltoall(&uneven, &mut uneven.clone(), int)));
+        assert!(refused(team.alltoall(uneven.clone(), uneven, int)));
     }
     let outside = size as u32;
-    assert!(refused(team.bcast(&mut [0; 4], int, outside)));
-    assert!(refused(team.gather(&send, &mut [], int, outside)));
+    assert!(refused(team.bcast(vec![0; 4], int, outside)));
+    assert!(refused(team.gather(send(), vec![], int, outside)));
 
     // The refusals left the team in step across ranks.
     wait(&ctx, team.barrier());
+
+    if size > 1 {
+        abandoned_collectives(&ctx, new_team, &oob);
+    }
+}
+
+/// Every rank but the root abandons a broadcast before the root posts it. UCC
+/// must then write into memory that nothing else uses.
+fn abandoned_collectives(ctx: &UccContext, new_team: impl Fn() -> UccTeam, oob: &Oob) {
+    const LEN: usize = 64;
+    let is_root = oob.rank == 0;
+    let line_up = || {
+        let mut all = vec![0; oob.size];
+        oob.allgather(&[0], &mut all).unwrap();
+    };
+    let in_progress = UccStatus::Known(UccError::InProgress);
+    let abandon: [fn(UccCollective) -> Option<UccStatus>; 3] = [
+        |running| {
+            drop(running);
+            None
+        },
+        |running| {
+            std::mem::forget(running);
+            None
+        },
+        |running| running.finalize().err(),
+    ];
+    for (abandon, expected) in abandon.into_iter().zip([None, None, Some(in_progress)]) {
+        let team = new_team();
+        if is_root {
+            line_up();
+            let sent = wait(ctx, team.bcast(vec![99; LEN], DataType::Uint8, 0));
+            assert_eq!(sent.dst, [99; LEN]);
+            line_up();
+            continue;
+        }
+        let buf = vec![0; LEN];
+        let address = buf.as_ptr();
+        let mut running = team.bcast(buf, DataType::Uint8, 0).unwrap();
+        assert_eq!(running.test(), Ok(false));
+        assert_eq!(running.buffers_mut(), None);
+        assert_eq!(abandon(running), expected);
+        // If the buffer was freed, the allocator reuses it for one of these.
+        let reused: Vec<_> = (0..32).map(|_| vec![7u8; LEN]).collect();
+        line_up();
+        poll(ctx, || {
+            // SAFETY: the buffer was leaked, so it is still allocated.
+            Ok(unsafe { address.read_volatile() } == 99)
+        });
+        assert!(std::hint::black_box(&reused).iter().all(|b| b == &[7; LEN]));
+        line_up();
+        // The abandoned collective keeps its team alive.
+        let refused = UccStatus::Known(UccError::ErrInvalidParam);
+        assert_eq!(team.destroy(), Err(refused));
+    }
 }
 
 /// The builder accepts each count layout it documents, and UCC then moves the
@@ -288,26 +339,28 @@ fn builder_collectives(ctx: &UccContext, team: &UccTeam, me: i32, n: i32) {
             .with_reduction_op(UccReductionOp::Sum)
             .with_root(root as u64)
     };
-    let run = |builder: CollectiveBuilder<'_>| {
-        let request = builder.init_and_post(team).unwrap();
-        poll(ctx, || request.test());
-    };
+    let run = |builder: CollectiveBuilder| wait(ctx, builder.init_and_post(team)).dst;
 
-    let mut buf = bytes(&[me]);
     let max = new(UccCollectiveType::Allreduce).with_reduction_op(UccReductionOp::Max);
-    run(max.with_inplace(&mut buf).with_count(1));
+    let buf = run(max.with_inplace(bytes(&[me])).with_count(1));
     assert_eq!(ints(&buf), [root]);
 
-    let mut buf = bytes(&[if is_root { 55 } else { 0 }]);
-    run(new(UccCollectiveType::Broadcast)
-        .with_inplace(&mut buf)
+    let buf = bytes(&[if is_root { 55 } else { 0 }]);
+    let buf = run(new(UccCollectiveType::Broadcast)
+        .with_inplace(buf)
         .with_count(1));
     assert_eq!(ints(&buf), [55]);
 
-    let (send, mut recv) = (bytes(&[me]), vec![0; 4 * n as usize]);
-    run(new(UccCollectiveType::Allgather)
-        .with_src(&send)
-        .with_dst(&mut recv)
+    // Without the in-place flag, a broadcast receives into its source.
+    let buf = bytes(&[if is_root { 56 } else { 0 }]);
+    let broadcast = new(UccCollectiveType::Broadcast).with_src(buf);
+    let buffers = wait(ctx, broadcast.with_count(1).init_and_post(team));
+    assert_eq!(ints(&buffers.src), [56]);
+
+    let send = || bytes(&[me]);
+    let recv = run(new(UccCollectiveType::Allgather)
+        .with_src(send())
+        .with_dst(vec![0; 4 * n as usize])
         .with_count(1)
         .with_dst_count(size));
     assert_eq!(ints(&recv), ranks);
@@ -316,71 +369,66 @@ fn builder_collectives(ctx: &UccContext, team: &UccTeam, me: i32, n: i32) {
         .iter()
         .map(|r| if *r == me { me } else { 0 })
         .collect();
-    let mut buf = bytes(&own_block);
-    run(new(UccCollectiveType::Allgather)
-        .with_inplace(&mut buf)
+    let buf = run(new(UccCollectiveType::Allgather)
+        .with_inplace(bytes(&own_block))
         .with_count(size));
     assert_eq!(ints(&buf), ranks);
 
-    let mut recv = on_root(4 * n as usize);
-    run(new(UccCollectiveType::Gather)
-        .with_src(&send)
-        .with_dst(&mut recv)
+    let recv = run(new(UccCollectiveType::Gather)
+        .with_src(send())
+        .with_dst(on_root(4 * n as usize))
         .with_count(1)
         .with_dst_count(size));
     if is_root {
         assert_eq!(ints(&recv), ranks);
     }
 
-    let mut recv = on_root(4);
-    run(new(UccCollectiveType::Reduce)
-        .with_src(&send)
-        .with_dst(&mut recv)
+    let recv = run(new(UccCollectiveType::Reduce)
+        .with_src(send())
+        .with_dst(on_root(4))
         .with_count(1));
     if is_root {
         assert_eq!(ints(&recv), [rank_sum]);
     }
 
-    let mut recv = vec![0; row.len()];
-    run(new(UccCollectiveType::Alltoall)
-        .with_src(&row)
-        .with_dst(&mut recv)
+    let recv = run(new(UccCollectiveType::Alltoall)
+        .with_src(row.clone())
+        .with_dst(vec![0; row.len()])
         .with_count(size));
     let column: Vec<i32> = ranks.iter().map(|from| 10 * from + me).collect();
     assert_eq!(ints(&recv), column);
 
-    let mut recv = vec![0; 4];
-    run(new(UccCollectiveType::ReduceScatter)
-        .with_src(&row)
-        .with_dst(&mut recv)
+    let recv = run(new(UccCollectiveType::ReduceScatter)
+        .with_src(row)
+        .with_dst(vec![0; 4])
         .with_count(size)
         .with_dst_count(1));
     assert_eq!(ints(&recv), [10 * rank_sum + n * me]);
 
     // A persistent collective runs again on each post.
     let persistent = crate::bindings::ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_PERSISTENT;
-    let mut recv = vec![0; 4];
-    let request = new(UccCollectiveType::Allreduce)
-        .with_src(&send)
-        .with_dst(&mut recv)
+    let mut collective = new(UccCollectiveType::Allreduce)
+        .with_src(send())
+        .with_dst(vec![0; 4])
         .with_count(1)
         .with_flags(persistent as u64)
         .init(team)
         .unwrap();
-    for _ in 0..3 {
-        request.post().unwrap();
-        poll(ctx, || request.test());
+    for round in 0..3 {
+        let (src, _) = collective.buffers_mut().unwrap();
+        src.copy_from_slice(&bytes(&[me + round]));
+        collective.post().unwrap();
+        poll(ctx, || collective.test());
+        let (_, dst) = collective.buffers_mut().unwrap();
+        assert_eq!(ints(dst), [rank_sum + n * round]);
     }
-    drop(request);
-    assert_eq!(ints(&recv), [rank_sum]);
+    let last = collective.finalize().unwrap();
+    assert_eq!(ints(&last.dst), [rank_sum + n * 2]);
 
     // `init` applies the checks before UCC runs.
-    let refused = new(UccCollectiveType::Allreduce)
-        .with_inplace(&mut buf)
-        .with_count(size + 1)
+    let short = new(UccCollectiveType::Allreduce)
+        .with_inplace(bytes(&[me]))
+        .with_count(2)
         .init(team);
-    assert!(matches!(
-        refused.err(),
-        Some(UccStatus::Known(UccError::ErrInvalidParam))
-    ));
+    assert!(refused(short));
 }

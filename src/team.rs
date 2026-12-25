@@ -27,7 +27,9 @@ use crate::bindings::{
     ucc_team_params_field_UCC_TEAM_PARAM_FIELD_SYNC_TYPE,
     ucc_team_params_field_UCC_TEAM_PARAM_FIELD_TEAM_SIZE,
 };
-use crate::collective::{DataType, ReductionOp, UccCollectiveRequest};
+use crate::collective::{
+    CollectiveBuilder, DataType, ReductionOp, UccCollective, UccCollectiveType,
+};
 use crate::context::UccContext;
 use crate::lib_init::UccSyncType;
 use crate::status::{check_status, UccError, UccStatus};
@@ -233,7 +235,12 @@ impl UccTeam {
             let ctx_ptr = &ctx_handle as *const ucc_context_h as *mut ucc_context_h;
             ucc_team_create_post(ctx_ptr, 1, params_ptr, &mut team)
         };
-        check_status(status)?;
+        if let Err(status) = check_status(status) {
+            // UCC may have created the team before it failed. Dropping it also
+            // leaks the context if UCC refuses to destroy it.
+            drop(UccTeamInner { handle: team, ctx });
+            return Err(status);
+        }
         if team.is_null() {
             return Err(UccStatus::Known(UccError::ErrNoResource));
         }
@@ -366,14 +373,6 @@ impl UccTeam {
         Ok(attr.ep())
     }
 
-    /// Whether this rank is `root`. Errors if `root` is outside the team.
-    fn is_root(&self, root: u32) -> Result<bool, UccStatus> {
-        if root >= self.size()? {
-            return Err(UccStatus::Known(UccError::ErrInvalidParam));
-        }
-        Ok(self.ep()? == u64::from(root))
-    }
-
     /// Element count for one `count`-element block per rank.
     fn total_count(&self, count: u64) -> Result<u64, UccStatus> {
         let (_, total) = allgather_counts(count, self.size()?)
@@ -381,85 +380,7 @@ impl UccTeam {
         Ok(total)
     }
 
-    /// Perform a non-blocking allreduce collective operation.
-    ///
-    /// This is a convenience method that initializes and posts an allreduce
-    /// collective in one step. The operation is in-place — the send buffer is
-    /// modified to contain the reduced result and must remain alive until the
-    /// returned request completes.
-    ///
-    /// # Arguments
-    ///
-    /// * `buf` — Send/receive buffer (mutable slice). Modified in place.
-    /// * `datatype` — Element data type (e.g., `DataType::Uchar`).
-    /// * `op` — Reduction operation (e.g., `ReductionOp::Sum`).
-    ///
-    /// Note: the buffer slices must outlive the returned
-    /// `UccCollectiveRequest<'a>` — the `'a` lifetime enforces this.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// # use ucc::{lib_init::UccLib, context::UccContext, team::UccTeam, collective::{DataType, ReductionOp}};
-    /// # let lib = UccLib::init().unwrap();
-    /// # let ctx = UccContext::new(lib).unwrap();
-    /// # let team = UccTeam::new(ctx).unwrap();
-    /// let mut buf = vec![1u8; 1024];
-    /// let mut req = team.allreduce(&mut buf, DataType::Uchar, ReductionOp::Sum).unwrap();
-    /// while !req.test().unwrap_or(false) {
-    ///     // progress...
-    /// }
-    /// ```
-    #[must_use = "Result should be checked"]
-    pub fn allreduce<'a>(
-        &'a self,
-        buf: &'a mut [u8],
-        datatype: DataType,
-        op: ReductionOp,
-    ) -> Result<UccCollectiveRequest<'a>, UccStatus> {
-        use crate::bindings::{
-            ucc_coll_args, ucc_coll_callback, ucc_coll_id_t,
-            ucc_coll_type_t_UCC_COLL_TYPE_ALLREDUCE, ucc_error_type_t_UCC_ERR_TYPE_LOCAL,
-            ucc_memory_type_UCC_MEMORY_TYPE_HOST,
-        };
-
-        let count = (buf.len() / datatype.size_in_bytes()) as u64;
-        let buf_ptr = buf.as_mut_ptr() as *mut std::os::raw::c_void;
-
-        // Safety: ucc_coll_args is a POD struct; we initialize all fields explicitly.
-        let mut args: ucc_coll_args = unsafe { std::mem::zeroed() };
-        args.coll_type = ucc_coll_type_t_UCC_COLL_TYPE_ALLREDUCE;
-        args.src.info.buffer = buf_ptr;
-        args.dst.info.buffer = buf_ptr;
-        args.src.info.count = count;
-        args.src.info.datatype = datatype.as_raw();
-        args.dst.info.count = count;
-        args.dst.info.datatype = datatype.as_raw();
-        args.src.info.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
-        args.dst.info.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
-        args.op = op.as_raw();
-        args.root = 0;
-        args.tag = 0 as ucc_coll_id_t;
-        args.flags = crate::bindings::ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE as u64;
-        // IN_PLACE is only honored when UCC_COLL_ARGS_FIELD_FLAGS is set:
-        // ucc_collective_init strips flags from a mask-less args struct.
-        args.mask |= crate::bindings::ucc_coll_args_field_UCC_COLL_ARGS_FIELD_FLAGS as u64;
-        args.error_type = ucc_error_type_t_UCC_ERR_TYPE_LOCAL;
-        args.cb = ucc_coll_callback {
-            cb: None,
-            data: std::ptr::null_mut(),
-        };
-        args.timeout = 0.0;
-
-        // SAFETY: args is fully initialized, the team handle is valid, and the
-        // buffers are borrowed for 'a with their lengths checked above.
-        unsafe { UccCollectiveRequest::init_and_post(&mut args, self.inner.handle) }
-    }
-
-    /// Perform a non-blocking barrier collective operation.
-    ///
-    /// Synchronizes all ranks in the team. No data is transferred —
-    /// this is a synchronization point only.
+    /// Post a barrier.
     ///
     /// # Example
     ///
@@ -467,219 +388,24 @@ impl UccTeam {
     /// # use ucc::{lib_init::UccLib, context::UccContext, team::UccTeam};
     /// # let lib = UccLib::init().unwrap();
     /// # let ctx = UccContext::new(lib).unwrap();
-    /// # let team = UccTeam::new(ctx).unwrap();
-    /// let mut req = team.barrier().unwrap();
-    /// while !req.test().unwrap_or(false) {
-    ///     // progress...
+    /// # let team = UccTeam::new(ctx.clone()).unwrap();
+    /// let barrier = team.barrier().unwrap();
+    /// while !barrier.test().unwrap() {
+    ///     ctx.progress();
     /// }
     /// ```
     #[must_use = "Result should be checked"]
-    pub fn barrier<'a>(&'a self) -> Result<UccCollectiveRequest<'a>, UccStatus> {
-        use crate::bindings::{
-            ucc_coll_args, ucc_coll_callback, ucc_coll_id_t, ucc_coll_type_t_UCC_COLL_TYPE_BARRIER,
-            ucc_error_type_t_UCC_ERR_TYPE_LOCAL, ucc_memory_type_UCC_MEMORY_TYPE_HOST,
-        };
-
-        // UCC requires a non-null buffer pointer even for zero-count barrier
-        // operations; a dangling pointer is safe because UCC never
-        // dereferences the buffer when counts are zero.
-        let buf_ptr = std::ptr::NonNull::<u8>::dangling().as_ptr() as *mut std::os::raw::c_void;
-
-        // Safety: ucc_coll_args is a POD struct; we initialize all fields explicitly.
-        let mut args: ucc_coll_args = unsafe { std::mem::zeroed() };
-        args.coll_type = ucc_coll_type_t_UCC_COLL_TYPE_BARRIER;
-        args.src.info.buffer = buf_ptr;
-        args.dst.info.buffer = buf_ptr;
-        args.src.info.count = 0;
-        args.src.info.datatype = DataType::Uchar.as_raw();
-        args.dst.info.count = 0;
-        args.dst.info.datatype = DataType::Uchar.as_raw();
-        args.src.info.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
-        args.dst.info.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
-        args.op = 0;
-        args.root = 0;
-        args.tag = 0 as ucc_coll_id_t;
-        args.flags = 0;
-        args.error_type = ucc_error_type_t_UCC_ERR_TYPE_LOCAL;
-        args.cb = ucc_coll_callback {
-            cb: None,
-            data: std::ptr::null_mut(),
-        };
-        args.timeout = 0.0;
-
-        // SAFETY: args is fully initialized, the team handle is valid, and the
-        // buffers are borrowed for 'a with their lengths checked above.
-        unsafe { UccCollectiveRequest::init_and_post(&mut args, self.inner.handle) }
+    pub fn barrier(&self) -> Result<UccCollective, UccStatus> {
+        CollectiveBuilder::new(UccCollectiveType::Barrier)
+            .with_count(0)
+            .init_and_post(self)
     }
 
-    /// Perform a non-blocking allgather collective operation.
+    /// Post an allreduce of `buf`, in place.
     ///
-    /// Each rank contributes its `sendbuf` data, and all ranks receive
-    /// the concatenated contributions from every rank into `recvbuf`.
-    /// `recvbuf` must remain alive until the returned request completes.
-    /// The layout in `recvbuf` is contiguous: rank 0's data first, then
-    /// rank 1's, and so on.
-    ///
-    /// # Arguments
-    ///
-    /// * `sendbuf` — Send buffer containing this rank's contribution.
-    /// * `recvbuf` — Receive buffer that will hold all ranks' contributions.
-    /// * `datatype` — Element data type (e.g., `DataType::Uchar`).
-    ///
-    /// Note: the buffer slices must outlive the returned
-    /// `UccCollectiveRequest<'a>` — the `'a` lifetime enforces this.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// # use ucc::{lib_init::UccLib, context::UccContext, team::UccTeam, collective::DataType};
-    /// # let lib = UccLib::init().unwrap();
-    /// # let ctx = UccContext::new(lib).unwrap();
-    /// # let team = UccTeam::new(ctx).unwrap();
-    /// let sendbuf = vec![42u8; 256];
-    /// let recv_size = 256 * team.size().unwrap() as usize;
-    /// let mut recvbuf = vec![0u8; recv_size];
-    /// let mut req = team.allgather(&sendbuf, &mut recvbuf, DataType::Uchar).unwrap();
-    /// while !req.test().unwrap_or(false) {
-    ///     // progress...
-    /// }
-    /// ```
-    #[must_use = "Result should be checked"]
-    pub fn allgather<'a>(
-        &'a self,
-        sendbuf: &'a [u8],
-        recvbuf: &'a mut [u8],
-        datatype: DataType,
-    ) -> Result<UccCollectiveRequest<'a>, UccStatus> {
-        use crate::bindings::{
-            ucc_coll_args, ucc_coll_callback, ucc_coll_id_t,
-            ucc_coll_type_t_UCC_COLL_TYPE_ALLGATHER, ucc_error_type_t_UCC_ERR_TYPE_LOCAL,
-            ucc_memory_type_UCC_MEMORY_TYPE_HOST,
-        };
-
-        let count = (sendbuf.len() / datatype.size_in_bytes()) as u64;
-        let dst_count = self.total_count(count)?;
-        check_len(recvbuf, dst_count, datatype)?;
-        let src_ptr = sendbuf.as_ptr() as *mut std::os::raw::c_void;
-        let dst_ptr = recvbuf.as_mut_ptr() as *mut std::os::raw::c_void;
-
-        // Safety: ucc_coll_args is a POD struct; we initialize all fields explicitly.
-        let mut args: ucc_coll_args = unsafe { std::mem::zeroed() };
-        args.coll_type = ucc_coll_type_t_UCC_COLL_TYPE_ALLGATHER;
-        args.src.info.buffer = src_ptr;
-        args.dst.info.buffer = dst_ptr;
-        args.src.info.count = count;
-        args.src.info.datatype = datatype.as_raw();
-        args.dst.info.count = dst_count;
-        args.dst.info.datatype = datatype.as_raw();
-        args.src.info.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
-        args.dst.info.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
-        args.op = 0;
-        args.root = 0;
-        args.tag = 0 as ucc_coll_id_t;
-        args.flags = 0;
-        args.error_type = ucc_error_type_t_UCC_ERR_TYPE_LOCAL;
-        args.cb = ucc_coll_callback {
-            cb: None,
-            data: std::ptr::null_mut(),
-        };
-        args.timeout = 0.0;
-
-        // SAFETY: args is fully initialized, the team handle is valid, and the
-        // buffers are borrowed for 'a with their lengths checked above.
-        unsafe { UccCollectiveRequest::init_and_post(&mut args, self.inner.handle) }
-    }
-
-    /// Perform a non-blocking broadcast collective operation.
-    ///
-    /// The root rank sends data to all other ranks. This is an in-place
-    /// operation — the same buffer is used for both send and receive. The
-    /// buffer must remain alive until the returned request completes; this
-    /// convenience API intentionally leaves the in-place flag unset because
-    /// UCC bcast uses the aliased buffer directly for root/non-root roles.
-    ///
-    /// # Arguments
-    ///
-    /// * `buf` — Send/receive buffer. On the root, it contains the data to
-    ///   broadcast. On non-roots, it receives the broadcast data.
-    /// * `datatype` — Element data type (e.g., `DataType::Uchar`).
-    /// * `root` — Rank of the root process that sends the data.
-    ///
-    /// Note: the buffer slices must outlive the returned
-    /// `UccCollectiveRequest<'a>` — the `'a` lifetime enforces this.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// # use ucc::{lib_init::UccLib, context::UccContext, team::UccTeam, collective::DataType};
-    /// # let lib = UccLib::init().unwrap();
-    /// # let ctx = UccContext::new(lib).unwrap();
-    /// # let team = UccTeam::new(ctx).unwrap();
-    /// let mut buf = vec![0u8; 1024];
-    /// let mut req = team.bcast(&mut buf, DataType::Uchar, 0).unwrap();
-    /// while !req.test().unwrap_or(false) {
-    ///     // progress...
-    /// }
-    /// ```
-    #[must_use = "Result should be checked"]
-    pub fn bcast<'a>(
-        &'a self,
-        buf: &'a mut [u8],
-        datatype: DataType,
-        root: u32,
-    ) -> Result<UccCollectiveRequest<'a>, UccStatus> {
-        use crate::bindings::{
-            ucc_coll_args, ucc_coll_callback, ucc_coll_id_t, ucc_coll_type_t_UCC_COLL_TYPE_BCAST,
-            ucc_error_type_t_UCC_ERR_TYPE_LOCAL, ucc_memory_type_UCC_MEMORY_TYPE_HOST,
-        };
-
-        self.is_root(root)?;
-        let count = (buf.len() / datatype.size_in_bytes()) as u64;
-        let buf_ptr = buf.as_mut_ptr() as *mut std::os::raw::c_void;
-
-        // Safety: ucc_coll_args is a POD struct; we initialize all fields explicitly.
-        let mut args: ucc_coll_args = unsafe { std::mem::zeroed() };
-        args.coll_type = ucc_coll_type_t_UCC_COLL_TYPE_BCAST;
-        args.src.info.buffer = buf_ptr;
-        args.dst.info.buffer = buf_ptr;
-        args.src.info.count = count;
-        args.src.info.datatype = datatype.as_raw();
-        args.dst.info.count = count;
-        args.dst.info.datatype = datatype.as_raw();
-        args.src.info.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
-        args.dst.info.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
-        args.op = 0;
-        args.root = root as u64;
-        args.tag = 0 as ucc_coll_id_t;
-        args.flags = 0;
-        args.error_type = ucc_error_type_t_UCC_ERR_TYPE_LOCAL;
-        args.cb = ucc_coll_callback {
-            cb: None,
-            data: std::ptr::null_mut(),
-        };
-        args.timeout = 0.0;
-
-        // SAFETY: args is fully initialized, the team handle is valid, and the
-        // buffers are borrowed for 'a with their lengths checked above.
-        unsafe { UccCollectiveRequest::init_and_post(&mut args, self.inner.handle) }
-    }
-
-    /// Perform a non-blocking reduce collective operation.
-    ///
-    /// All ranks send data, and the root rank receives the reduced result.
-    /// Only the root's receive buffer is populated after completion.
-    ///
-    /// # Arguments
-    ///
-    /// * `sendbuf` — Send buffer containing this rank's data.
-    /// * `recvbuf` — Receive buffer for the reduced result. On the root it must
-    ///   be at least as long as `sendbuf`; other ranks may pass an empty slice.
-    /// * `datatype` — Element data type (e.g., `DataType::Uchar`).
-    /// * `op` — Reduction operation (e.g., `ReductionOp::Sum`).
-    /// * `root` — Rank of the root process that receives the result.
-    ///
-    /// Note: the buffer slices must outlive the returned
-    /// `UccCollectiveRequest<'a>` — the `'a` lifetime enforces this.
+    /// Like the other collectives here, this takes its buffers by value, and
+    /// [`UccCollective::finalize`] returns them once it has completed. The
+    /// in-place or receive buffer is [`crate::collective::Buffers::dst`].
     ///
     /// # Example
     ///
@@ -687,279 +413,173 @@ impl UccTeam {
     /// # use ucc::{lib_init::UccLib, context::UccContext, team::UccTeam, collective::{DataType, ReductionOp}};
     /// # let lib = UccLib::init().unwrap();
     /// # let ctx = UccContext::new(lib).unwrap();
-    /// # let team = UccTeam::new(ctx).unwrap();
-    /// let sendbuf = vec![1u8; 1024];
-    /// let mut recvbuf = vec![0u8; 1024];
-    /// let mut req = team.reduce(&sendbuf, &mut recvbuf, DataType::Uchar, ReductionOp::Sum, 0).unwrap();
-    /// while !req.test().unwrap_or(false) {
-    ///     // progress...
+    /// # let team = UccTeam::new(ctx.clone()).unwrap();
+    /// let sum = team.allreduce(vec![1u8; 1024], DataType::Uchar, ReductionOp::Sum).unwrap();
+    /// while !sum.test().unwrap() {
+    ///     ctx.progress();
     /// }
+    /// let result = sum.finalize().unwrap().dst;
     /// ```
     #[must_use = "Result should be checked"]
-    pub fn reduce<'a>(
-        &'a self,
-        sendbuf: &'a [u8],
-        recvbuf: &'a mut [u8],
+    pub fn allreduce(
+        &self,
+        buf: Vec<u8>,
+        datatype: DataType,
+        op: ReductionOp,
+    ) -> Result<UccCollective, UccStatus> {
+        CollectiveBuilder::new(UccCollectiveType::Allreduce)
+            .with_dtype(datatype)
+            .with_reduction_op(op)
+            .with_count(elements(&buf, datatype))
+            .with_inplace(buf)
+            .init_and_post(self)
+    }
+
+    /// Post an allgather. `recv` must hold `send.len()` bytes for every rank,
+    /// and receives them in rank order.
+    #[must_use = "Result should be checked"]
+    pub fn allgather(
+        &self,
+        send: Vec<u8>,
+        recv: Vec<u8>,
+        datatype: DataType,
+    ) -> Result<UccCollective, UccStatus> {
+        let count = elements(&send, datatype);
+        CollectiveBuilder::new(UccCollectiveType::Allgather)
+            .with_dtype(datatype)
+            .with_count(count)
+            .with_dst_count(self.total_count(count)?)
+            .with_src(send)
+            .with_dst(recv)
+            .init_and_post(self)
+    }
+
+    /// Post a broadcast of `buf` from `root`, in place.
+    #[must_use = "Result should be checked"]
+    pub fn bcast(
+        &self,
+        buf: Vec<u8>,
+        datatype: DataType,
+        root: u32,
+    ) -> Result<UccCollective, UccStatus> {
+        CollectiveBuilder::new(UccCollectiveType::Broadcast)
+            .with_dtype(datatype)
+            .with_root(root.into())
+            .with_count(elements(&buf, datatype))
+            .with_inplace(buf)
+            .init_and_post(self)
+    }
+
+    /// Post a reduce to `root`. On the root, `recv` must be at least as long as
+    /// `send`. Other ranks may pass an empty one.
+    #[must_use = "Result should be checked"]
+    pub fn reduce(
+        &self,
+        send: Vec<u8>,
+        recv: Vec<u8>,
         datatype: DataType,
         op: ReductionOp,
         root: u32,
-    ) -> Result<UccCollectiveRequest<'a>, UccStatus> {
-        use crate::bindings::{
-            ucc_coll_args, ucc_coll_callback, ucc_coll_id_t, ucc_coll_type_t_UCC_COLL_TYPE_REDUCE,
-            ucc_error_type_t_UCC_ERR_TYPE_LOCAL, ucc_memory_type_UCC_MEMORY_TYPE_HOST,
-        };
-
-        let count = (sendbuf.len() / datatype.size_in_bytes()) as u64;
-        if self.is_root(root)? {
-            check_len(recvbuf, count, datatype)?;
-        }
-        let src_ptr = sendbuf.as_ptr() as *mut std::os::raw::c_void;
-        let dst_ptr = recvbuf.as_mut_ptr() as *mut std::os::raw::c_void;
-
-        // Safety: ucc_coll_args is a POD struct; we initialize all fields explicitly.
-        let mut args: ucc_coll_args = unsafe { std::mem::zeroed() };
-        args.coll_type = ucc_coll_type_t_UCC_COLL_TYPE_REDUCE;
-        args.src.info.buffer = src_ptr;
-        args.dst.info.buffer = dst_ptr;
-        args.src.info.count = count;
-        args.src.info.datatype = datatype.as_raw();
-        args.dst.info.count = count;
-        args.dst.info.datatype = datatype.as_raw();
-        args.src.info.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
-        args.dst.info.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
-        args.op = op.as_raw();
-        args.root = root as u64;
-        args.tag = 0 as ucc_coll_id_t;
-        args.flags = 0;
-        args.error_type = ucc_error_type_t_UCC_ERR_TYPE_LOCAL;
-        args.cb = ucc_coll_callback {
-            cb: None,
-            data: std::ptr::null_mut(),
-        };
-        args.timeout = 0.0;
-
-        // SAFETY: args is fully initialized, the team handle is valid, and the
-        // buffers are borrowed for 'a with their lengths checked above.
-        unsafe { UccCollectiveRequest::init_and_post(&mut args, self.inner.handle) }
+    ) -> Result<UccCollective, UccStatus> {
+        CollectiveBuilder::new(UccCollectiveType::Reduce)
+            .with_dtype(datatype)
+            .with_root(root.into())
+            .with_reduction_op(op)
+            .with_count(elements(&send, datatype))
+            .with_src(send)
+            .with_dst(recv)
+            .init_and_post(self)
     }
 
-    /// Non-blocking gather: all ranks send, root receives.
-    ///
-    /// On the root, `recvbuf` must hold `sendbuf.len()` bytes for every rank,
-    /// in rank order. Other ranks may pass an empty `recvbuf`.
-    ///
-    /// Note: the buffer slices must outlive the returned
-    /// `UccCollectiveRequest<'a>` — the `'a` lifetime enforces this.
+    /// Post a gather to `root`. On the root, `recv` must hold `send.len()` bytes
+    /// for every rank, and receives them in rank order. Other ranks may pass an
+    /// empty one.
     #[must_use = "Result should be checked"]
-    pub fn gather<'a>(
-        &'a self,
-        sendbuf: &'a [u8],
-        recvbuf: &'a mut [u8],
+    pub fn gather(
+        &self,
+        send: Vec<u8>,
+        recv: Vec<u8>,
         datatype: DataType,
         root: u32,
-    ) -> Result<UccCollectiveRequest<'a>, UccStatus> {
-        use crate::bindings::{
-            ucc_coll_args, ucc_coll_callback, ucc_coll_id_t, ucc_coll_type_t_UCC_COLL_TYPE_GATHER,
-            ucc_error_type_t_UCC_ERR_TYPE_LOCAL, ucc_memory_type_UCC_MEMORY_TYPE_HOST,
-        };
-
-        let count = (sendbuf.len() / datatype.size_in_bytes()) as u64;
-        let total = self.total_count(count)?;
-        if self.is_root(root)? {
-            check_len(recvbuf, total, datatype)?;
-        }
-        let src_ptr = sendbuf.as_ptr() as *mut std::os::raw::c_void;
-        let dst_ptr = recvbuf.as_mut_ptr() as *mut std::os::raw::c_void;
-
-        let mut args: ucc_coll_args = unsafe { std::mem::zeroed() };
-        args.coll_type = ucc_coll_type_t_UCC_COLL_TYPE_GATHER;
-        args.src.info.buffer = src_ptr;
-        args.dst.info.buffer = dst_ptr;
-        args.src.info.count = count;
-        args.src.info.datatype = datatype.as_raw();
-        args.dst.info.count = total;
-        args.dst.info.datatype = datatype.as_raw();
-        args.src.info.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
-        args.dst.info.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
-        args.root = root as u64;
-        args.tag = 0 as ucc_coll_id_t;
-        args.flags = 0;
-        args.error_type = ucc_error_type_t_UCC_ERR_TYPE_LOCAL;
-        args.cb = ucc_coll_callback {
-            cb: None,
-            data: std::ptr::null_mut(),
-        };
-        args.timeout = 0.0;
-
-        // SAFETY: args is fully initialized, the team handle is valid, and the
-        // buffers are borrowed for 'a with their lengths checked above.
-        unsafe { UccCollectiveRequest::init_and_post(&mut args, self.inner.handle) }
+    ) -> Result<UccCollective, UccStatus> {
+        let count = elements(&send, datatype);
+        CollectiveBuilder::new(UccCollectiveType::Gather)
+            .with_dtype(datatype)
+            .with_root(root.into())
+            .with_count(count)
+            .with_dst_count(self.total_count(count)?)
+            .with_src(send)
+            .with_dst(recv)
+            .init_and_post(self)
     }
 
-    /// Non-blocking scatter: root sends, all ranks receive.
+    /// Post a scatter from `root`. On the root, `send` must hold `recv.len()`
+    /// bytes for every rank, in rank order. Other ranks may pass an empty one.
     ///
-    /// On the root, `sendbuf` must hold `recvbuf.len()` bytes for every rank,
-    /// in rank order. Other ranks may pass an empty `sendbuf`. UCC 1.9.0's
-    /// host transports have no scatter algorithm, so any non-empty scatter
-    /// returns `UccError::ErrNotSupported` there.
-    ///
-    /// Note: the buffer slices must outlive the returned
-    /// `UccCollectiveRequest<'a>` — the `'a` lifetime enforces this.
+    /// UCC 1.9.0's host transports have no scatter algorithm, so any non-empty
+    /// scatter returns `UccError::ErrNotSupported` there.
     #[must_use = "Result should be checked"]
-    pub fn scatter<'a>(
-        &'a self,
-        sendbuf: &'a [u8],
-        recvbuf: &'a mut [u8],
+    pub fn scatter(
+        &self,
+        send: Vec<u8>,
+        recv: Vec<u8>,
         datatype: DataType,
         root: u32,
-    ) -> Result<UccCollectiveRequest<'a>, UccStatus> {
-        use crate::bindings::{
-            ucc_coll_args, ucc_coll_callback, ucc_coll_id_t, ucc_coll_type_t_UCC_COLL_TYPE_SCATTER,
-            ucc_error_type_t_UCC_ERR_TYPE_LOCAL, ucc_memory_type_UCC_MEMORY_TYPE_HOST,
-        };
-
-        let count = (recvbuf.len() / datatype.size_in_bytes()) as u64;
-        let total = self.total_count(count)?;
-        if self.is_root(root)? {
-            check_len(sendbuf, total, datatype)?;
-        }
-        let src_ptr = sendbuf.as_ptr() as *mut std::os::raw::c_void;
-        let dst_ptr = recvbuf.as_mut_ptr() as *mut std::os::raw::c_void;
-
-        let mut args: ucc_coll_args = unsafe { std::mem::zeroed() };
-        args.coll_type = ucc_coll_type_t_UCC_COLL_TYPE_SCATTER;
-        args.src.info.buffer = src_ptr;
-        args.dst.info.buffer = dst_ptr;
-        args.src.info.count = total;
-        args.src.info.datatype = datatype.as_raw();
-        args.dst.info.count = count;
-        args.dst.info.datatype = datatype.as_raw();
-        args.src.info.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
-        args.dst.info.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
-        args.root = root as u64;
-        args.tag = 0 as ucc_coll_id_t;
-        args.flags = 0;
-        args.error_type = ucc_error_type_t_UCC_ERR_TYPE_LOCAL;
-        args.cb = ucc_coll_callback {
-            cb: None,
-            data: std::ptr::null_mut(),
-        };
-        args.timeout = 0.0;
-
-        // SAFETY: args is fully initialized, the team handle is valid, and the
-        // buffers are borrowed for 'a with their lengths checked above.
-        unsafe { UccCollectiveRequest::init_and_post(&mut args, self.inner.handle) }
+    ) -> Result<UccCollective, UccStatus> {
+        let count = elements(&recv, datatype);
+        CollectiveBuilder::new(UccCollectiveType::Scatter)
+            .with_dtype(datatype)
+            .with_root(root.into())
+            .with_count(self.total_count(count)?)
+            .with_dst_count(count)
+            .with_src(send)
+            .with_dst(recv)
+            .init_and_post(self)
     }
 
-    /// Non-blocking alltoall.
-    ///
-    /// Both buffers hold one equal-sized block per rank, in rank order. The
-    /// element count of `sendbuf` must be a multiple of the team size.
-    ///
-    /// Note: the buffer slices must outlive the returned
-    /// `UccCollectiveRequest<'a>` — the `'a` lifetime enforces this.
+    /// Post an alltoall. Both buffers hold one equal-sized block per rank, in
+    /// rank order. The element count of `send` must be a multiple of the team
+    /// size, and `recv` must be at least as long.
     #[must_use = "Result should be checked"]
-    pub fn alltoall<'a>(
-        &'a self,
-        sendbuf: &'a [u8],
-        recvbuf: &'a mut [u8],
+    pub fn alltoall(
+        &self,
+        send: Vec<u8>,
+        recv: Vec<u8>,
         datatype: DataType,
-    ) -> Result<UccCollectiveRequest<'a>, UccStatus> {
-        use crate::bindings::{
-            ucc_coll_args, ucc_coll_callback, ucc_coll_id_t,
-            ucc_coll_type_t_UCC_COLL_TYPE_ALLTOALL, ucc_error_type_t_UCC_ERR_TYPE_LOCAL,
-            ucc_memory_type_UCC_MEMORY_TYPE_HOST,
-        };
-
-        let count = (sendbuf.len() / datatype.size_in_bytes()) as u64;
-        if !count.is_multiple_of(u64::from(self.size()?)) {
-            return Err(UccStatus::Known(UccError::ErrInvalidParam));
-        }
-        check_len(recvbuf, count, datatype)?;
-        let src_ptr = sendbuf.as_ptr() as *mut std::os::raw::c_void;
-        let dst_ptr = recvbuf.as_mut_ptr() as *mut std::os::raw::c_void;
-
-        let mut args: ucc_coll_args = unsafe { std::mem::zeroed() };
-        args.coll_type = ucc_coll_type_t_UCC_COLL_TYPE_ALLTOALL;
-        args.src.info.buffer = src_ptr;
-        args.dst.info.buffer = dst_ptr;
-        args.src.info.count = count;
-        args.src.info.datatype = datatype.as_raw();
-        args.dst.info.count = count;
-        args.dst.info.datatype = datatype.as_raw();
-        args.src.info.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
-        args.dst.info.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
-        args.tag = 0 as ucc_coll_id_t;
-        args.flags = 0;
-        args.error_type = ucc_error_type_t_UCC_ERR_TYPE_LOCAL;
-        args.cb = ucc_coll_callback {
-            cb: None,
-            data: std::ptr::null_mut(),
-        };
-        args.timeout = 0.0;
-
-        // SAFETY: args is fully initialized, the team handle is valid, and the
-        // buffers are borrowed for 'a with their lengths checked above.
-        unsafe { UccCollectiveRequest::init_and_post(&mut args, self.inner.handle) }
+    ) -> Result<UccCollective, UccStatus> {
+        CollectiveBuilder::new(UccCollectiveType::Alltoall)
+            .with_dtype(datatype)
+            .with_count(elements(&send, datatype))
+            .with_src(send)
+            .with_dst(recv)
+            .init_and_post(self)
     }
 
-    /// Non-blocking reduce-scatter.
-    ///
-    /// Note: the buffer slices must outlive the returned
-    /// `UccCollectiveRequest<'a>` — the `'a` lifetime enforces this.
+    /// Post a reduce-scatter. `send` must hold `recv.len()` bytes for every
+    /// rank. `recv` receives this rank's block of the result.
     #[must_use = "Result should be checked"]
-    pub fn reduce_scatter<'a>(
-        &'a self,
-        sendbuf: &'a [u8],
-        recvbuf: &'a mut [u8],
+    pub fn reduce_scatter(
+        &self,
+        send: Vec<u8>,
+        recv: Vec<u8>,
         datatype: DataType,
         op: ReductionOp,
-    ) -> Result<UccCollectiveRequest<'a>, UccStatus> {
-        use crate::bindings::{
-            ucc_coll_args, ucc_coll_callback, ucc_coll_id_t,
-            ucc_coll_type_t_UCC_COLL_TYPE_REDUCE_SCATTER, ucc_error_type_t_UCC_ERR_TYPE_LOCAL,
-            ucc_memory_type_UCC_MEMORY_TYPE_HOST,
-        };
-
-        let count = (recvbuf.len() / datatype.size_in_bytes()) as u64;
-        let src_count = self.total_count(count)?;
-        check_len(sendbuf, src_count, datatype)?;
-        let src_ptr = sendbuf.as_ptr() as *mut std::os::raw::c_void;
-        let dst_ptr = recvbuf.as_mut_ptr() as *mut std::os::raw::c_void;
-
-        let mut args: ucc_coll_args = unsafe { std::mem::zeroed() };
-        args.coll_type = ucc_coll_type_t_UCC_COLL_TYPE_REDUCE_SCATTER;
-        args.src.info.buffer = src_ptr;
-        args.dst.info.buffer = dst_ptr;
-        args.src.info.count = src_count;
-        args.src.info.datatype = datatype.as_raw();
-        args.dst.info.count = count;
-        args.dst.info.datatype = datatype.as_raw();
-        args.src.info.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
-        args.dst.info.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
-        args.op = op.as_raw();
-        args.tag = 0 as ucc_coll_id_t;
-        args.flags = 0;
-        args.error_type = ucc_error_type_t_UCC_ERR_TYPE_LOCAL;
-        args.cb = ucc_coll_callback {
-            cb: None,
-            data: std::ptr::null_mut(),
-        };
-        args.timeout = 0.0;
-
-        // SAFETY: args is fully initialized, the team handle is valid, and the
-        // buffers are borrowed for 'a with their lengths checked above.
-        unsafe { UccCollectiveRequest::init_and_post(&mut args, self.inner.handle) }
+    ) -> Result<UccCollective, UccStatus> {
+        let count = elements(&recv, datatype);
+        CollectiveBuilder::new(UccCollectiveType::ReduceScatter)
+            .with_dtype(datatype)
+            .with_reduction_op(op)
+            .with_count(self.total_count(count)?)
+            .with_dst_count(count)
+            .with_src(send)
+            .with_dst(recv)
+            .init_and_post(self)
     }
 }
 
-/// Errors unless `buf` holds `count` elements of `datatype`.
-fn check_len(buf: &[u8], count: u64, datatype: DataType) -> Result<(), UccStatus> {
-    let elems = (buf.len() / datatype.size_in_bytes()) as u64;
-    if elems < count {
-        return Err(UccStatus::Known(UccError::ErrInvalidParam));
-    }
-    Ok(())
+/// The number of whole elements in `buf`.
+fn elements(buf: &[u8], datatype: DataType) -> u64 {
+    (buf.len() / datatype.size_in_bytes()) as u64
 }
 
 fn allgather_counts(send_elems: u64, team_size: u32) -> Option<(u64, u64)> {
@@ -1329,10 +949,10 @@ mod tests {
             let lib = UccLib::init().expect("ucc_init");
             let ctx = UccContext::new(lib).expect("context create");
             let team = UccTeam::new(ctx.clone()).expect("team create");
-            let sendbuf = [42u8; 64];
-            let mut recvbuf = vec![0u8; 64];
+            let sendbuf = vec![42u8; 64];
+            let recvbuf = vec![0u8; 64];
             let req = team
-                .allgather(&sendbuf, &mut recvbuf, DataType::Uchar)
+                .allgather(sendbuf, recvbuf, DataType::Uchar)
                 .expect("allgather post");
             let mut iterations = 0;
             while !req.test().unwrap_or(false) {
@@ -1351,10 +971,8 @@ mod tests {
             let lib = UccLib::init().expect("ucc_init");
             let ctx = UccContext::new(lib).expect("context create");
             let team = UccTeam::new(ctx.clone()).expect("team create");
-            let mut buf = vec![42u8; 128];
-            let req = team
-                .bcast(&mut buf, DataType::Uchar, 0)
-                .expect("bcast post");
+            let buf = vec![42u8; 128];
+            let req = team.bcast(buf, DataType::Uchar, 0).expect("bcast post");
             let mut iterations = 0;
             while !req.test().unwrap_or(false) {
                 ctx.progress();
@@ -1373,9 +991,9 @@ mod tests {
             let ctx = UccContext::new(lib).expect("context create");
             let team = UccTeam::new(ctx.clone()).expect("team create");
             let sendbuf = vec![1u8; 64];
-            let mut recvbuf = vec![0u8; 64];
+            let recvbuf = vec![0u8; 64];
             let req = team
-                .reduce(&sendbuf, &mut recvbuf, DataType::Uchar, ReductionOp::Sum, 0)
+                .reduce(sendbuf, recvbuf, DataType::Uchar, ReductionOp::Sum, 0)
                 .expect("reduce post");
             let mut iterations = 0;
             while !req.test().unwrap_or(false) {
@@ -1394,9 +1012,9 @@ mod tests {
             let lib = UccLib::init().expect("ucc_init");
             let ctx = UccContext::new(lib).expect("context create");
             let team = UccTeam::new(ctx.clone()).expect("team create");
-            let mut buf = vec![1u8; 128];
+            let buf = vec![1u8; 128];
             let req = team
-                .allreduce(&mut buf, DataType::Uchar, ReductionOp::Sum)
+                .allreduce(buf, DataType::Uchar, ReductionOp::Sum)
                 .expect("allreduce post");
             let mut iterations = 0;
             while !req.test().unwrap_or(false) {
@@ -1569,11 +1187,11 @@ mod tests {
             let lib = UccLib::init().expect("ucc_init");
             let ctx = UccContext::new(lib).expect("context create");
             let team = UccTeam::new(ctx.clone()).expect("team create");
-            // 32 i32 elements = 128 bytes; allreduce takes &mut [u8] and the
+            // 32 i32 elements = 128 bytes; allreduce takes bytes and the
             // datatype tells UCC how to interpret the buffer.
-            let mut buf = vec![1u8; 128];
+            let buf = vec![1u8; 128];
             let req = team
-                .allreduce(&mut buf, DataType::Int32, ReductionOp::Sum)
+                .allreduce(buf, DataType::Int32, ReductionOp::Sum)
                 .expect("allreduce Int32 post");
             let mut iterations = 0;
             while !req.test().unwrap_or(false) {
@@ -1592,9 +1210,9 @@ mod tests {
             let lib = UccLib::init().expect("ucc_init");
             let ctx = UccContext::new(lib).expect("context create");
             let team = UccTeam::new(ctx.clone()).expect("team create");
-            let mut buf = vec![42u8; 128];
+            let buf = vec![42u8; 128];
             assert!(matches!(
-                team.bcast(&mut buf, DataType::Uchar, 1),
+                team.bcast(buf, DataType::Uchar, 1),
                 Err(UccStatus::Known(UccError::ErrInvalidParam))
             ));
         }
@@ -1606,9 +1224,9 @@ mod tests {
             let ctx = UccContext::new(lib).expect("context create");
             let team = UccTeam::new(ctx.clone()).expect("team create");
             let sendbuf = vec![7u8; 64];
-            let mut recvbuf = vec![0u8; 64];
+            let recvbuf = vec![0u8; 64];
             let req = team
-                .reduce(&sendbuf, &mut recvbuf, DataType::Uchar, ReductionOp::Max, 0)
+                .reduce(sendbuf, recvbuf, DataType::Uchar, ReductionOp::Max, 0)
                 .expect("reduce Max post");
             let mut iterations = 0;
             while !req.test().unwrap_or(false) {

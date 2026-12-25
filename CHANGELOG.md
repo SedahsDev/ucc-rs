@@ -5,7 +5,11 @@
 ### Breaking Changes
 - `UccLib::finalize`, `UccTeam::destroy`, `UccLibMulti::finalize`, `UccContextMulti::destroy` and `UccTeamMulti::destroy` take `self`, so a released handle can no longer be used. Before, using a `UccLib` or `UccTeam` after releasing it, for example with `UccContext::new(lib)` or `team.size()`, crashed from safe code. `UccContextMulti::destroy` now returns UCC's status. `UccTeamMulti::destroy` returns UCC's status instead of always `ErrTimedOut`.
 - `UccTeam::destroy` returns `ErrInvalidParam` if other clones of the team exist, as `UccLib::finalize` does. It used to return `Ok(())` without destroying the team.
-- `UccCollective::finalize` and `UccCollectiveRequest::finalize` take `self`, so a finalized collective can no longer be used. Before, any call after `finalize()` except `is_valid()`, `coll_type()` or another `finalize()` dereferenced a null pointer from safe code. `is_valid()` is removed, because it would always be true. To migrate, drop the `mut` from the binding.
+- Collectives own their buffers. `CollectiveBuilder::with_src`, `with_dst` and `with_inplace` and the `UccTeam` collectives take `Vec<u8>` instead of slices, and `UccCollective::finalize` returns them as `Buffers`. Before, safe code could drop, forget or finalize a running collective and reuse its buffer while UCC still wrote to it. An abandoned or failed collective now leaks its buffers.
+- `UccCollectiveRequest` is removed. The `UccTeam` collectives return `UccCollective`.
+- `UccCollective` and `CollectiveBuilder` have no lifetime parameter. `UccCollective::post` takes `&mut self`.
+- `UccCollective::finalize` takes `self`, so a finalized collective can no longer be used. Before, most calls after `finalize()` dereferenced a null pointer from safe code. `is_valid()` is removed, because it would always be true.
+- Finalizing a running collective returns `InProgress` instead of `ErrInvalidParam`, and finalizing a failed one returns the error it failed with.
 - `UccContextType` is the native enum replacing `ucc_context_type_t` in `UccContextParams::with_type()` and `UccContextAttrs::context_type()` (#36).
 - `UccContextParams` no longer exposes `inner_mut()`; use typed setters instead. `with_oob()` takes the native `UccOobColl` wrapper instead of raw `ucc_context_oob_coll_t` (#36).
 - `UccContextAttrs` exposes native attribute values through typed getters, including `context_type()` (#36).
@@ -24,17 +28,15 @@
 - `UccSyncType` is the native enum replacing `ucc_coll_sync_type_t` in public signatures (#30).
 - `UccLibParams` no longer exposes `inner_mut()`; use typed setters instead (#30).
 - `UccLibAttrs` exposes native attribute values through typed getters instead of bindgen types (#30).
-- `UccCollectiveRequest` now requires a lifetime parameter `'a` tied to the buffer borrow. All convenience methods on `UccTeam` (`allreduce`, `bcast`, `allgather`, etc.) now return `UccCollectiveRequest<'a>`.
-- `UccCollective` also now has a lifetime parameter `'a`.
-- `CollectiveBuilder::init` and `CollectiveBuilder::init_and_post` now return `Result<UccCollective<'a>, UccStatus>`.
 - `as_raw()` on `UccCollectiveType`, `UccReductionOp`, and `DataType` is now `pub(crate)`; bindgen types (`ucc_coll_type_t`, `ucc_reduction_op_t`, `ucc_datatype_t`, `ucc_coll_req_h`) no longer appear in public signatures.
 - `handle()` on `UccLibConfig`, `UccLib`, `UccContext`, `UccTeam`, and `UccMemHandle` is now `pub(crate)` (`UccMemHandle::handle` is test-only); the bindgen handle types (`ucc_lib_h`, `ucc_lib_config_h`, `ucc_context_h`, `ucc_team_h`, `ucc_mem_map_mem_h`) no longer appear in public signatures.
 
 ### Features
+- `CollectiveBuilder` needs only the buffers a rank uses, so Barrier, FanIn and FanOut need none.
+- `UccCollective::buffers_mut` gives access to the buffers between the posts of a persistent collective.
 - `UccLib::finalize(self) -> Result<(), UccStatus>`: explicit, fallible teardown of the library handle (#25). Rejected with an error while other `UccLib` clones exist; `Drop` still auto-finalizes when `finalize()` was not called.
 
 ### Documentation
-- Document the buffer-lifetime requirement on the `UccTeam` convenience collectives (`allreduce`, `allgather`, `bcast`, `reduce`, `gather`, `scatter`, `alltoall`, `reduce_scatter`) and on `CollectiveBuilder`: the buffer slices must outlive the returned request, which the `'a` lifetime enforces (#48)
 - README states UCC 1.9.0 as the supported version (bindings baseline and CI-tested); add `BINDINGS.md` documenting that committed `src/bindings.rs` is the source of truth and when to rerun bindgen (#20)
 
 ### CI
@@ -46,7 +48,7 @@
 
 ### Fixes
 - When creating a `UccTeam` fails or times out, or UCC fails to destroy one, its context is leaked. It used to be destroyed while the team was still live, which UCC forbids.
-- `CollectiveBuilder::init` checks its arguments before calling UCC. Safe code could make UCC read and write outside the slices, or crash, with a count larger than the buffer, counts that disagree, a `with_src` broadcast on a non-root rank, a GatherV, ScatterV or AlltoallV, or an invalid `with_dtype_raw` value. These now return `ErrInvalidParam` (`ErrNotSupported` for the V types). See the `CollectiveBuilder` docs for the count each collective expects.
+- `CollectiveBuilder::init` checks its arguments before calling UCC. Safe code could make UCC read and write outside the slices, or crash, with a count larger than the buffer, counts that disagree, a GatherV, ScatterV or AlltoallV, or an invalid `with_dtype_raw` value. These now return `ErrInvalidParam` (`ErrNotSupported` for the V types). See the `CollectiveBuilder` docs for the count each collective expects.
 - Dropping a persistent `UccCollective` that was posted again and is still running no longer tries to finalize it.
 - `CollectiveBuilder::init` refuses the timeout and memory-handle flags, because the builder cannot set the arguments they need, and `with_flags` no longer clears the flag set by `with_inplace`.
 - `UccTeam`'s collective methods and `CollectiveBuilder::init_and_post` no longer fail on every call. They called UCC's `ucc_collective_init_and_post`, which always returns `UCC_ERR_NOT_IMPLEMENTED`; they now initialize and then post. `UccTeam::scatter` still returns `ErrNotSupported` for host buffers, because UCC 1.9.0 has no scatter algorithm for them.

@@ -77,8 +77,8 @@ fn main() {
 
 ## Safety notes
 
-- Keep collective buffers alive until requests complete.
-- `CollectiveBuilder` ties buffer slices to a lifetime and takes raw host pointers for UCC.
+- A collective owns its buffers while UCC uses them. `finalize()` returns them.
+- Dropping a collective that is still running leaks it, its buffers and its team. Poll `test()` until it completes.
 
 ## Polling for collective completion
 
@@ -89,9 +89,8 @@ use ucc::collective::{CollectiveBuilder, DataType, UccCollectiveType, UccReducti
 use ucc::team::UccTeam;
 
 fn example(team: &UccTeam) -> Result<(), Box<dyn std::error::Error>> {
-    let mut buf = [0u8; 256];
     let coll = CollectiveBuilder::new(UccCollectiveType::Allreduce)
-        .with_inplace(&mut buf)
+        .with_inplace(vec![0u8; 256])
         .with_count(256)
         .with_dtype(DataType::Uchar)
         .with_reduction_op(UccReductionOp::Sum)
@@ -102,12 +101,13 @@ fn example(team: &UccTeam) -> Result<(), Box<dyn std::error::Error>> {
     while !coll.test()? {
         team.progress();
     }
+    let _result = coll.finalize()?.dst;
 
     Ok(())
 }
 ```
 
-Note: The `request()` handle is `pub(crate)` to avoid exposing bindgen types in the public API. Use `test()` to poll. `is_complete()` is also true for a failed collective, so call `check()` after it.
+Note: Use `test()` to poll. `is_complete()` is also true for a failed collective, so call `check()` after it.
 
 ## License
 
