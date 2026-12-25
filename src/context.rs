@@ -449,6 +449,17 @@ mod tests {
     }
 
     #[test]
+    fn context_params_sync_type_sets_mask() {
+        let mut params = UccContextParams::default();
+        params.0.mask = 0;
+        params.with_sync_type(UccSyncType::Collectives);
+        assert_eq!(
+            params.0.mask,
+            crate::bindings::ucc_context_params_field_UCC_CONTEXT_PARAM_FIELD_SYNC_TYPE as u64
+        );
+    }
+
+    #[test]
     fn test_ucc_context_params_with_id() {
         let mut params = UccContextParams::default();
         params.with_id(42);

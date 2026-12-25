@@ -14,15 +14,15 @@ use crate::bindings::{
     ucc_coll_type_t_UCC_COLL_TYPE_GATHER, ucc_coll_type_t_UCC_COLL_TYPE_GATHERV,
     ucc_coll_type_t_UCC_COLL_TYPE_REDUCE, ucc_coll_type_t_UCC_COLL_TYPE_REDUCE_SCATTER,
     ucc_coll_type_t_UCC_COLL_TYPE_SCATTER, ucc_coll_type_t_UCC_COLL_TYPE_SCATTERV,
-    ucc_collective_finalize, ucc_collective_init, ucc_collective_init_and_post,
-    ucc_collective_post, ucc_collective_triggered_post, ucc_datatype_t,
-    ucc_dt_type_t_UCC_DATATYPE_PREDEFINED, ucc_dt_type_t_UCC_DATATYPE_SHIFT,
-    ucc_error_type_t_UCC_ERR_TYPE_LOCAL, ucc_memory_type_UCC_MEMORY_TYPE_HOST, ucc_reduction_op_t,
-    ucc_reduction_op_t_UCC_OP_BAND, ucc_reduction_op_t_UCC_OP_BOR, ucc_reduction_op_t_UCC_OP_BXOR,
-    ucc_reduction_op_t_UCC_OP_LAND, ucc_reduction_op_t_UCC_OP_LOR, ucc_reduction_op_t_UCC_OP_LXOR,
-    ucc_reduction_op_t_UCC_OP_MAX, ucc_reduction_op_t_UCC_OP_MIN, ucc_reduction_op_t_UCC_OP_PROD,
-    ucc_reduction_op_t_UCC_OP_SUM, ucc_status_t, ucc_status_t_UCC_INPROGRESS, ucc_status_t_UCC_OK,
-    ucc_status_t_UCC_OPERATION_INITIALIZED,
+    ucc_collective_finalize, ucc_collective_init, ucc_collective_post,
+    ucc_collective_triggered_post, ucc_datatype_t, ucc_dt_type_t_UCC_DATATYPE_PREDEFINED,
+    ucc_dt_type_t_UCC_DATATYPE_SHIFT, ucc_error_type_t_UCC_ERR_TYPE_LOCAL,
+    ucc_memory_type_UCC_MEMORY_TYPE_HOST, ucc_reduction_op_t, ucc_reduction_op_t_UCC_OP_BAND,
+    ucc_reduction_op_t_UCC_OP_BOR, ucc_reduction_op_t_UCC_OP_BXOR, ucc_reduction_op_t_UCC_OP_LAND,
+    ucc_reduction_op_t_UCC_OP_LOR, ucc_reduction_op_t_UCC_OP_LXOR, ucc_reduction_op_t_UCC_OP_MAX,
+    ucc_reduction_op_t_UCC_OP_MIN, ucc_reduction_op_t_UCC_OP_PROD, ucc_reduction_op_t_UCC_OP_SUM,
+    ucc_status_t, ucc_status_t_UCC_INPROGRESS, ucc_status_t_UCC_OK,
+    ucc_status_t_UCC_OPERATION_INITIALIZED, ucc_team_h,
 };
 use crate::status::{check_status, UccError, UccStatus};
 use crate::team::UccTeam;
@@ -258,7 +258,7 @@ impl<'a> UccCollectiveRequest<'a> {
     #[allow(non_upper_case_globals)]
     pub fn test(&self) -> Result<bool, UccStatus> {
         let status = unsafe {
-            // Safety: self.request is a valid handle from ucc_collective_init_and_post.
+            // Safety: self.request is a valid handle from ucc_collective_init.
             ucc_collective_test(self.request)
         };
         match status {
@@ -270,6 +270,28 @@ impl<'a> UccCollectiveRequest<'a> {
             s if s < 0 => Err(UccStatus::from_raw(s)),
             s => Err(UccStatus::Unknown(s)),
         }
+    }
+
+    /// Initialize `args` on `team` and post the operation.
+    ///
+    /// A failed post still finalizes the request, through `Drop`.
+    ///
+    /// # Safety
+    /// `args` must be fully initialized, `team` must be a valid team handle,
+    /// and the buffers in `args` must be large enough for the operation and
+    /// stay valid for `'a`.
+    pub(crate) unsafe fn init_and_post(
+        args: &mut ucc_coll_args,
+        team: ucc_team_h,
+    ) -> Result<Self, UccStatus> {
+        let mut request: ucc_coll_req_h = std::ptr::null_mut();
+        check_status(ucc_collective_init(args, &mut request, team))?;
+        if request.is_null() {
+            return Err(UccStatus::Known(UccError::ErrNoResource));
+        }
+        let request = Self::new(request);
+        check_status(ucc_collective_post(request.request))?;
+        Ok(request)
     }
 
     pub(crate) fn new(request: ucc_coll_req_h) -> Self {
@@ -513,27 +535,14 @@ impl<'a> CollectiveBuilder<'a> {
 
     /// Initialize and post the collective in a single call.
     ///
-    /// Convenience method that calls `ucc_collective_init_and_post` —
-    /// combines initialization and posting into one FFI call.
+    /// Same as [`Self::init`] followed by [`UccCollective::post`]. UCC's own
+    /// `ucc_collective_init_and_post` always returns
+    /// `UCC_ERR_NOT_IMPLEMENTED`, so it is not used.
     #[must_use = "Result should be checked"]
     pub fn init_and_post(self, team: &UccTeam) -> Result<UccCollective<'a>, UccStatus> {
-        let mut args = self.build_args()?;
-        let mut coll_req: ucc_coll_req_h = std::ptr::null_mut();
-        let status = unsafe {
-            // SAFETY: args is fully initialized POD; team handle is valid.
-            ucc_collective_init_and_post(&mut args, &mut coll_req, team.handle())
-        };
-        check_status(status)?;
-        if coll_req.is_null() {
-            return Err(UccStatus::Known(UccError::ErrNoResource));
-        }
-        Ok(UccCollective {
-            request: coll_req,
-            coll_type: self.coll_type,
-            completed: std::cell::Cell::new(false),
-            _team: team.clone(),
-            _phantom: std::marker::PhantomData,
-        })
+        let collective = self.init(team)?;
+        collective.post()?;
+        Ok(collective)
     }
 
     /// Build the internal `ucc_coll_args` struct from builder state.
@@ -715,7 +724,7 @@ impl<'a> UccCollective<'a> {
     #[allow(non_upper_case_globals)]
     pub fn test(&self) -> Result<bool, UccStatus> {
         let status = unsafe {
-            // SAFETY: self.request is a valid handle from ucc_collective_init_and_post.
+            // SAFETY: self.request is a valid handle from ucc_collective_init.
             ucc_collective_test(self.request)
         };
         match status {
@@ -766,21 +775,45 @@ mod tests {
     use crate::lib_init::UccLib;
 
     #[test]
-    fn test_collective_type_as_raw() {
-        assert_eq!(
-            UccCollectiveType::Allreduce.as_raw(),
-            ucc_coll_type_t_UCC_COLL_TYPE_ALLREDUCE
-        );
-        assert_eq!(
-            UccCollectiveType::Broadcast.as_raw(),
-            ucc_coll_type_t_UCC_COLL_TYPE_BCAST
-        );
+    fn collective_types_map_to_their_ucc_constants() {
+        use UccCollectiveType::*;
+        for (ty, raw) in [
+            (Allreduce, ucc_coll_type_t_UCC_COLL_TYPE_ALLREDUCE),
+            (Reduce, ucc_coll_type_t_UCC_COLL_TYPE_REDUCE),
+            (Broadcast, ucc_coll_type_t_UCC_COLL_TYPE_BCAST),
+            (Allgather, ucc_coll_type_t_UCC_COLL_TYPE_ALLGATHER),
+            (ReduceScatter, ucc_coll_type_t_UCC_COLL_TYPE_REDUCE_SCATTER),
+            (Gather, ucc_coll_type_t_UCC_COLL_TYPE_GATHER),
+            (GatherV, ucc_coll_type_t_UCC_COLL_TYPE_GATHERV),
+            (Scatter, ucc_coll_type_t_UCC_COLL_TYPE_SCATTER),
+            (ScatterV, ucc_coll_type_t_UCC_COLL_TYPE_SCATTERV),
+            (Alltoall, ucc_coll_type_t_UCC_COLL_TYPE_ALLTOALL),
+            (AlltoallV, ucc_coll_type_t_UCC_COLL_TYPE_ALLTOALLV),
+            (Barrier, ucc_coll_type_t_UCC_COLL_TYPE_BARRIER),
+            (FanIn, ucc_coll_type_t_UCC_COLL_TYPE_FANIN),
+            (FanOut, ucc_coll_type_t_UCC_COLL_TYPE_FANOUT),
+        ] {
+            assert_eq!(ty.as_raw(), raw, "{ty:?}");
+        }
     }
 
     #[test]
-    fn test_reduction_op_as_raw() {
-        assert_eq!(UccReductionOp::Sum.as_raw(), ucc_reduction_op_t_UCC_OP_SUM);
-        assert_eq!(UccReductionOp::Max.as_raw(), ucc_reduction_op_t_UCC_OP_MAX);
+    fn reduction_ops_map_to_their_ucc_constants() {
+        use UccReductionOp::*;
+        for (op, raw) in [
+            (Sum, ucc_reduction_op_t_UCC_OP_SUM),
+            (Prod, ucc_reduction_op_t_UCC_OP_PROD),
+            (Max, ucc_reduction_op_t_UCC_OP_MAX),
+            (Min, ucc_reduction_op_t_UCC_OP_MIN),
+            (Land, ucc_reduction_op_t_UCC_OP_LAND),
+            (Lor, ucc_reduction_op_t_UCC_OP_LOR),
+            (Lxor, ucc_reduction_op_t_UCC_OP_LXOR),
+            (Band, ucc_reduction_op_t_UCC_OP_BAND),
+            (Bor, ucc_reduction_op_t_UCC_OP_BOR),
+            (Bxor, ucc_reduction_op_t_UCC_OP_BXOR),
+        ] {
+            assert_eq!(op.as_raw(), raw, "{op:?}");
+        }
     }
 
     #[test]
@@ -1083,7 +1116,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a UCC backend with allgather support"]
     fn allgather_counts_zero_send_elems() {
         let lib = UccLib::init().unwrap();
         let ctx = UccContext::new(lib.clone()).unwrap();
@@ -1096,7 +1128,9 @@ mod tests {
         let request = team
             .allgather(send_buf, &mut recv_buf, DataType::Uint8)
             .unwrap();
-        while !request.test().unwrap() {}
+        while !request.test().unwrap() {
+            ctx.progress();
+        }
         assert_eq!(request.raw_status(), ucc_status_t_UCC_OK);
         drop(request);
 
@@ -1104,7 +1138,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a UCC backend with allgather support"]
     fn allgather_counts_single_rank() {
         let lib = UccLib::init().unwrap();
         let ctx = UccContext::new(lib.clone()).unwrap();
@@ -1115,7 +1148,9 @@ mod tests {
         let request = team
             .allgather(&send_buf, &mut recv_buf, DataType::Uint8)
             .unwrap();
-        while !request.test().unwrap() {}
+        while !request.test().unwrap() {
+            ctx.progress();
+        }
         assert_eq!(request.raw_status(), ucc_status_t_UCC_OK);
         drop(request);
 

@@ -109,7 +109,7 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 ### Strengths
 
 1. **Direct FFI calls** — Minimal indirection between Rust and UCC
-2. **Non-blocking collectives** — Uses `ucc_collective_init_and_post` for async execution
+2. **Non-blocking collectives** — Uses `ucc_collective_init` + `ucc_collective_post` for async execution
 3. **`#[inline]` potential** — Hot paths could benefit from `#[inline]` attributes
 
 ### Concerns

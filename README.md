@@ -85,10 +85,7 @@ fn main() {
 Safe helper methods prevent direct access to raw FFI status fields.
 
 ```rust
-use ucc::collective::{CollectiveBuilder, UccCollectiveType};
-use ucc::datatype::DataType;
-use ucc::lib_init::UccLib;
-use ucc::reduction::UccReductionOp;
+use ucc::collective::{CollectiveBuilder, DataType, UccCollectiveType, UccReductionOp};
 use ucc::team::UccTeam;
 
 fn example(team: &UccTeam) -> Result<(), Box<dyn std::error::Error>> {
