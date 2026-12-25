@@ -53,6 +53,7 @@
 - Migration: Replace `ucc_thread_mode_t_UCC_THREAD_SINGLE` with `UccThreadMode::Single`, `ucc_coll_sync_type_t_UCC_SYNC_COLLECTIVES` with `UccSyncType::Collectives`
 - Migration: Replace `ucc_coll_sync_type_t_UCC_SYNC_COLLECTIVES` with `UccSyncType::Collectives`, `ucc_post_ordering_t` with `UccPostOrdering::Unordered`/`Ordered`/`Relaxed`, use `params.with_*()` setters instead of `inner_mut().field = value`
 - Migration: Replace `triggered_post(ee_handle, event_ptr)` with `triggered_post(&ee, &event)` using native `UccExecutionEngine` and `UccEvent` types
+- Require bindgen 0.72.1. With libclang 22, older bindgen emits an opaque `ucc_coll_req` (`_address: u8`, no `status`), so `UCC_GENERATE_BINDINGS=1` failed to compile. The committed bindings are unchanged.
 
 ### Migration
 - Replace `UccLibParams::inner_mut()`, `UccContextParams::inner_mut()`, and `UccTeamParams::inner_mut()` field assignments with the corresponding `with_*()` setters, passing native enums and wrappers rather than bindgen values

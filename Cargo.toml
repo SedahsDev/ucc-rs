@@ -10,7 +10,7 @@ categories = ["api-bindings", "science"]
 repository = "https://github.com/SedahsDev/ucc-rs"
 
 [build-dependencies]
-bindgen = "0.70.1"
+bindgen = "0.72.1"
 
 [dependencies]
 libc = "0.2"
