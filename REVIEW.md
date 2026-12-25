@@ -4,6 +4,7 @@
 **Version:** 0.1.0
 **Reviewed:** 2025-07-09
 **Reviewer:** Sedahs (agent-alpha)
+**Updated:** 2026-12-25. Removed the concerns that have been fixed. The rest was not reviewed again.
 
 ---
 
@@ -11,7 +12,7 @@
 
 ucc-rs provides safe Rust wrappers around the UCC C API for collective communication operations (allreduce, broadcast, allgather, reduce, barrier, etc.). The project follows the same architectural patterns as ucx-rs and pmix-rs: two-tier status system, RAII resource management, builder patterns, and Arc-backed shared ownership. The code is well-documented and demonstrates deep understanding of both the UCC API and Rust safety guarantees.
 
-**Overall Quality:** Very Good (8.5/10) — the most mature of the three remaining projects. Excellent status/error handling, thorough tests, and clean API design. Minor issues around build system portability and some code duplication.
+**Overall Quality:** Very Good (8.5/10) — the most mature of the three remaining projects. Excellent status/error handling, thorough tests, and clean API design.
 
 ---
 
@@ -21,15 +22,16 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 
 - `src/lib.rs` — Crate root, module declarations, re-exports
 - `src/lib_init.rs` — `UccLib` RAII wrapper for library initialization/finalization
-- `src/context.rs` — `UccContext` and `UccContextConfig` (509 lines, comprehensive)
-- `src/team.rs` — `UccTeam` with collective convenience methods (1003 lines, largest module)
-- `src/collective.rs` — `CollectiveBuilder`, `UccCollective`, `UccCollectiveRequest`, `DataType`, `UccReductionOp`
+- `src/context.rs` — `UccContext` and `UccContextConfig`
+- `src/team.rs` — `UccTeam` with collective convenience methods
+- `src/collective.rs` — `CollectiveBuilder`, `UccCollective`, `Buffers`, `DataType`, `UccReductionOp`
+- `src/typestate.rs` — `UccLibMulti`, `UccContextMulti`, `UccTeamMulti`, for use from several threads (see `docs/TYPESTATE.md`)
 - `src/memory.rs` — `UccMemHandle` for memory registration
-- `src/status.rs` — `UccError`/`UccStatus` two-tier status system (440 lines, excellent)
+- `src/status.rs` — `UccError`/`UccStatus` two-tier status system
 - `src/event_engine.rs` — Event-driven execution engine for triggered collectives
 - `src/bindings.rs` — Auto-generated FFI bindings from `ucc.h`
-- `build.rs` — bindgen with offline fallback
-- `Cargo.toml` — Package manifest with optional `ucx-sys` integration
+- `build.rs` — Uses the committed bindings; runs bindgen only on request
+- `Cargo.toml` — Package manifest
 
 ### Strengths
 
@@ -42,9 +44,7 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 
 ### Concerns
 
-1. **`team.rs` is monolithic** — At 1003 lines, `team.rs` is the largest single file. The collective convenience methods (`allreduce`, `barrier`, `allgather`, `bcast`, `reduce`) could be split into a separate `team_collective.rs` module for better organization.
-2. **`Arc` (not `Rc`) for shared handles — with Send/Sync still gated** — UCC thread mode is a library-wide property (SINGLE/FUNNELED/MULTIPLE), not a per-handle "thread-local" rule. Shared handles now use Arc (issue #70). Blanket `Send + Sync` is intentionally NOT added: `Arc<T>` is `Send` only when `T: Send + Sync`, and `Sync` on `UccTeam` would assert concurrent use is safe, which UCC forbids (no concurrent collectives on one team). A Multi-mode typestate is the follow-up (issue #70).
-3. **`CollectiveBuilder` stores addresses as `usize`** — The builder stores buffer addresses as `Option<usize>` instead of holding references to `UccMemHandle`. This bypasses the borrow checker — if the `UccMemHandle` is dropped before the collective executes, the builder holds a dangling pointer. Consider storing `*const u8` with explicit lifetime documentation, or requiring the builder to hold strong references to the memory handles.
+1. **`team.rs` is large** — The collective convenience methods could move to a separate `team_collective.rs`.
 
 ---
 
@@ -52,7 +52,7 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 
 ### Strengths
 
-1. **Ergonomic convenience methods** — `team.allreduce(&mut buf, DataType::Uchar, ReductionOp::Sum)` is simple and intuitive
+1. **Ergonomic convenience methods** — `team.allreduce(buf, DataType::Uchar, ReductionOp::Sum)` is simple and intuitive
 2. **Two-phase team creation** — `ucc_team_create_post` + `ucc_team_create_test` is correctly wrapped with a polling loop and timeout
 3. **`UccContextAttrField` with `BitOr`** — Attribute field masks combine naturally with `|` operator
 4. **`DataType::size_in_bytes()`** — Helpful utility method that eliminates a common source of bugs
@@ -60,11 +60,8 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 
 ### Concerns
 
-1. **`team.barrier()` uses dummy buffer** — The barrier implementation allocates a 1-byte dummy buffer and passes it to UCC. While this works, it's a code smell. Consider using `std::ptr::null_mut()` if UCC allows it for barrier operations, or document why the dummy buffer is needed.
-2. **`UccCollectiveRequest::test` dereferences raw pointer** — `(*self.request).status` directly dereferences the UCC request handle. If UCC frees completed requests automatically, this is a use-after-free. Verify UCC's request lifecycle semantics.
-3. **`UccContextParams::with_oob` takes raw FFI struct** — The OOB callback setter accepts `ucc_context_oob_coll_t` directly, which contains C function pointers. Consider providing a safe wrapper that takes `Box<dyn Fn>` and manages the C callback lifecycle.
-4. **Missing `reduce_scatter`, `gather`, `scatter`, `alltoall` convenience methods** — The `team.rs` module has `allreduce`, `barrier`, `allgather`, `bcast`, `reduce`, but not the other collective types. Consider adding them for API completeness.
-5. **`ReductionOp` alias** — `pub type ReductionOp = UccReductionOp` is for backward compatibility with osu-rs. Consider deprecating the alias and using `UccReductionOp` directly for consistency.
+1. **`with_oob` takes raw C callbacks** — `UccOobColl` holds C function pointers and a raw `coll_info` pointer, but the setters are safe functions. Consider a safe wrapper that takes `Box<dyn Fn>` and manages the C callback lifecycle.
+2. **`ReductionOp` alias** — `pub type ReductionOp = UccReductionOp` is for backward compatibility with osu-rs. Consider deprecating the alias and using `UccReductionOp` directly for consistency.
 
 ---
 
@@ -73,17 +70,15 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 ### Strengths
 
 1. **Comprehensive safety comments** — Every `unsafe` block has a detailed safety rationale
-2. **RAII for all resources** — `UccLib`, `UccContext`, `UccContextConfig`, `UccTeam`, `UccCollective`, `UccCollectiveRequest`, `UccMemHandle` all have `Drop` implementations
+2. **RAII for all resources** — `UccLib`, `UccContext`, `UccContextConfig`, `UccTeam`, `UccCollective`, `UccMemHandle` all have `Drop` implementations
 3. **Null handle checks in Drop** — All `Drop` implementations check for null before calling destroy/finalize
 4. **Handle nulling after destroy** — Handles are set to null after destroy to prevent double-free, and explicit `destroy`/`finalize` methods take `self`, so a released handle cannot be used
 5. **`#[must_use]` on handles** — Prevents accidental handle drops
 
 ### Concerns
 
-1. **`CollectiveBuilder` address lifetime** — As noted above, storing buffer addresses as `usize` bypasses lifetime enforcement. If the `UccMemHandle` is dropped, the collective operates on freed memory. This is the most significant safety concern in the project.
-2. **`UccContext::with_params` drops config before context is fully created** — The `UccContextConfig` is created, used in `ucc_context_create`, then dropped. If `ucc_context_create` fails, the config is still properly dropped, so this is correct. But the comment "config is dropped here" could be clearer about the error path.
-3. **`UccCollectiveRequest::test` raw deref** — Directly reading `(*self.request).status` assumes the request handle is always valid. If UCC frees requests on completion, this is undefined behavior after completion. Add a flag to track whether the request has been tested as complete.
-4. **`event_engine.rs` not reviewed in detail** — The event engine module was not fully read. Ensure it follows the same safety patterns as the rest of the codebase.
+1. **`UccContext::with_params` drops config before context is fully created** — The `UccContextConfig` is created, used in `ucc_context_create`, then dropped. If `ucc_context_create` fails, the config is still properly dropped, so this is correct. But the comment "config is dropped here" could be clearer about the error path.
+2. **`event_engine.rs` not reviewed in detail** — The event engine module was not fully read. Ensure it follows the same safety patterns as the rest of the codebase.
 
 ---
 
@@ -91,16 +86,15 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 
 ### Strengths
 
-1. **Two-phase team creation with timeout** — Correctly implements `ucc_team_create_post` + polling `ucc_team_create_test` with a 10,000-iteration timeout
+1. **Two-phase team creation with timeout** — Correctly implements `ucc_team_create_post` + polling `ucc_team_create_test` with a configurable timeout
 2. **Proper flush on endpoint close** — Ensures pending operations complete before resource cleanup
 3. **Context config lifecycle** — Config is read before context creation and released afterward, matching UCC API requirements
 4. **Memory registration** — `UccMemHandle` correctly maps and unmaps memory with UCC
 
 ### Concerns
 
-1. **Team creation timeout is arbitrary** — The 10,000-iteration timeout in `with_params` is hardcoded. Consider making it configurable or using a time-based timeout.
-2. **`from_parent` delegates to `with_params`** — The `UccTeam::from_parent` method ignores the parent team and delegates to `with_params`. The comment explains this is due to UCC 1.9.x limitations, but the API is misleading. Consider renaming to `new_from_context` or documenting that parent hierarchy is not yet supported.
-3. **`UccContextParams` default sets OOB callbacks to `None`** — The default params set `oob.allgather = None`, etc. If UCC requires OOB callbacks for multi-process teams, the default will fail silently. Consider documenting this requirement.
+1. **`from_parent` delegates to `with_params`** — The `UccTeam::from_parent` method ignores the parent team and delegates to `with_params`. The comment explains this is due to UCC 1.9.x limitations, but the API is misleading. Consider renaming to `new_from_context` or documenting that parent hierarchy is not yet supported.
+2. **`UccContextParams` default sets OOB callbacks to `None`** — The default params set `oob.allgather = None`, etc. If UCC requires OOB callbacks for multi-process teams, the default will fail silently. Consider documenting this requirement.
 
 ---
 
@@ -131,10 +125,7 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 
 ### Concerns
 
-1. **No team integration tests** — `team.rs` has no tests. Add tests for team creation, attribute queries, and collective operations
-2. **No collective builder tests** — `collective.rs` has only 3 unit tests (enum conversions, builder creation). Add integration tests for actual collective execution
-3. **No multi-process tests** — All tests are single-process. Add `#[ignore]` tests for multi-process collectives that can be run on a DVM
-4. **Missing event engine tests** — `event_engine.rs` appears to have no tests
+1. **No tests of triggered collectives** — The tests in `event_engine.rs` cover parameters, conversions and trait bounds only
 
 ---
 
@@ -142,16 +133,14 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 
 ### Strengths
 
-1. **bindgen with offline fallback** — Same pattern as ucx-rs, enables builds without libclang
+1. **Committed bindings** — Builds need no libclang
 2. **`UCC_PREFIX` environment variable** — Configurable UCC installation path (better than hardcoded)
 3. **`rerun-if-env-changed=UCC_PREFIX`** — Correctly declares environment dependency
-4. **Optional `ucx-sys` dependency** — Clean feature flag for UCX integration path
 
 ### Concerns
 
-1. **Default `UCC_PREFIX` is hardcoded** — `"/home/bzf/.local/ucc"` is hardcoded as the default. Use `"/usr"` as the default and let users override via `UCC_PREFIX`.
-2. **`allow(clippy::all)` in bindings** — The generated bindings have `#![allow(clippy::all)]` which suppresses all Clippy warnings. This is appropriate for generated code but should be documented.
-3. **No `pkg-config` integration** — Consider using `pkg-config` to discover UCC automatically, falling back to `UCC_PREFIX`.
+1. **`allow(clippy::all)` in bindings** — The generated bindings have `#![allow(clippy::all)]` which suppresses all Clippy warnings. This is appropriate for generated code but should be documented.
+2. **No `pkg-config` integration** — Consider using `pkg-config` to discover UCC automatically, falling back to `UCC_PREFIX`.
 
 ---
 
@@ -165,42 +154,11 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 4. **Clean module organization** — Each module has a clear responsibility
 5. **No `unwrap()` in production code** — Error paths are properly handled with `Result` returns
 
-### Concerns
-
-1. **Code duplication in collective methods** — `allreduce`, `allgather`, `bcast`, `reduce` in `team.rs` share ~80% of their code (args struct initialization). Consider a macro or helper function to reduce duplication.
-2. **Long lines in team.rs** — Some lines exceed 100 characters. Run `cargo fmt` to ensure consistency.
-3. **Missing Clippy run** — Run `cargo clippy` to catch potential issues
-
 ---
 
-## Actionable Recommendations
+## Open Recommendations
 
-### High Priority
-
-1. **Fix `CollectiveBuilder` address lifetime** — Either hold strong references to `UccMemHandle` or document the unsafety explicitly. This is the most critical safety issue.
-2. **Make default `UCC_PREFIX` portable** — Change from `/home/bzf/.local/ucc` to `/usr` with env override
-3. **Add team and collective integration tests** — At minimum, test team creation and a simple allreduce
-
-### Medium Priority
-
-4. **Reduce collective method duplication** — Use a macro for the repeated `ucc_coll_args` initialization pattern in `team.rs`
-5. **Add missing collective convenience methods** — `reduce_scatter`, `gather`, `scatter`, `alltoall`
-6. **Document `UccCollectiveRequest::test` lifecycle** — Clarify whether UCC auto-frees requests and whether repeated `test()` calls are safe
-7. **Add `Send`/`Sync` support** — Feature flag for `Arc`-backed wrappers
-
-### Low Priority
-
-8. **Run `cargo clippy` and `cargo fmt`** — Fix any warnings
-9. **Split `team.rs`** — Separate collective convenience methods into `team_collective.rs`
-10. **Add event engine tests** — Cover triggered collective posting
-11. **Consider `pkg-config` integration** — For automatic UCC discovery
-
----
-
-## Summary
-
-ucc-rs is the most polished of the three remaining projects. The status/error handling system is exemplary, the RAII patterns are consistent, and the test coverage is good (though could be better for team/collective modules). The main concerns are the `CollectiveBuilder` address lifetime issue and the hardcoded default `UCC_PREFIX`. With these fixes, this is ready for community release.
-
-**Key strengths:** Excellent status system, thorough tests, consistent RAII, ergonomic convenience methods, type-safe enums
-**Key weaknesses:** CollectiveBuilder lifetime bypass, hardcoded default path, code duplication in collective methods, no team/collective integration tests
-**Recommendation:** Fix the CollectiveBuilder safety issue and make UCC_PREFIX portable. The code quality is high and this is the strongest of the three projects reviewed.
+1. **Test triggered collectives** — Cover `event_engine.rs` and `UccCollective::triggered_post`
+2. **Provide a safe OOB wrapper** — Replace the raw callbacks taken by `with_oob`
+3. **Split `team.rs`** — Separate collective convenience methods into `team_collective.rs`
+4. **Consider `pkg-config` integration** — For automatic UCC discovery
