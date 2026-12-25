@@ -292,7 +292,7 @@ impl UccContextMulti {
                 // Hard error: UCC says the team handle is invalid and the caller
                 // must ucc_team_destroy. Destroy the team (bounded, progress), then
                 // drop the context only if the team is gone; else leak both.
-                if destroy_team_bounded(&mut team, ctx_handle, TEAM_DESTROY_ITERS) {
+                if destroy_team_bounded(team, ctx_handle, TEAM_DESTROY_ITERS).is_ok() {
                     drop(self); // team gone -> safe to destroy the context
                 } else {
                     std::mem::forget(self); // leak context (team still live/invalid)
@@ -342,30 +342,25 @@ impl Drop for UccContextMulti {
 // ---------------------------------------------------------------------------
 
 /// Bounded destroy of a team, progressing `ctx` while it reports INPROGRESS.
-/// Returns `true` if the team was destroyed (handle nulled); `false` on
-/// timeout/error with the handle left intact (caller must LEAK, not destroy the
-/// context while the team is live).
-#[allow(non_upper_case_globals)]
-fn destroy_team_bounded(team: &mut ucc_team_h, ctx: ucc_context_h, max_iters: u32) -> bool {
+/// Returns UCC's last status if the team was not destroyed (`InProgress` if the
+/// bound was reached). The caller must then LEAK the context, not destroy it
+/// while the team is live.
+fn destroy_team_bounded(
+    team: ucc_team_h,
+    ctx: ucc_context_h,
+    max_iters: u32,
+) -> Result<(), UccStatus> {
     let mut iters = 0;
-    while !(*team).is_null() {
-        match unsafe { ucc_team_destroy(*team) } {
-            ucc_status_t_UCC_OK => {
-                *team = std::ptr::null_mut();
-                return true;
-            }
-            ucc_status_t_UCC_INPROGRESS => {
-                unsafe { ucc_context_progress(ctx) };
-                iters += 1;
-                if iters >= max_iters {
-                    return false;
-                }
-                std::thread::sleep(TEAM_POLL);
-            }
-            _ => return false, // error; leave intact, caller leaks
+    loop {
+        // SAFETY: the caller passes a live team and its context.
+        let status = unsafe { ucc_team_destroy(team) };
+        iters += 1;
+        if status != ucc_status_t_UCC_INPROGRESS || iters >= max_iters {
+            return check_status(status);
         }
+        unsafe { ucc_context_progress(ctx) };
+        std::thread::sleep(TEAM_POLL);
     }
-    true
 }
 
 /// A UCC team handle in Multi mode: `Send` + `!Sync`, owned, single-owner.
@@ -386,9 +381,10 @@ pub struct UccTeamMulti {
 impl UccTeamMulti {
     /// Destroy the team and then its context.
     ///
-    /// Dropping the team does the same, but ignores the result. If UCC does not
-    /// destroy the team, this returns `ErrTimedOut`, and the team and its
-    /// context are leaked.
+    /// Dropping the team does the same, but ignores the result. While UCC
+    /// reports `UCC_INPROGRESS`, this progresses the context and tries again, a
+    /// limited number of times. If UCC still has not destroyed the team, this
+    /// returns its status, and the team and its context are leaked.
     ///
     /// This consumes the handle, so it cannot be used afterwards:
     ///
@@ -407,13 +403,13 @@ impl UccTeamMulti {
         let Some(ctx) = self._ctx.take() else {
             return Ok(());
         };
-        if destroy_team_bounded(&mut self.handle, ctx.handle, TEAM_DESTROY_ITERS) {
-            return ctx.destroy();
+        if let Err(status) = destroy_team_bounded(self.handle, ctx.handle, TEAM_DESTROY_ITERS) {
+            // The team is still live, and destroying its context now would be a
+            // use-after-free. Dropping the raw team handle leaks the team too.
+            std::mem::forget(ctx);
+            return Err(status);
         }
-        // The team is still live, and destroying its context now would be a
-        // use-after-free. Dropping the raw team handle leaks the team too.
-        std::mem::forget(ctx);
-        Err(UccStatus::Known(UccError::ErrTimedOut))
+        ctx.destroy()
     }
 }
 
@@ -543,8 +539,7 @@ mod tests {
                 _ctx: Some(lib.context(shared()).unwrap()),
             };
             if explicit {
-                let timed_out = Err(UccStatus::Known(UccError::ErrTimedOut));
-                assert_eq!(team.destroy(), timed_out);
+                assert_eq!(team.destroy(), refused);
             } else {
                 drop(team);
             }

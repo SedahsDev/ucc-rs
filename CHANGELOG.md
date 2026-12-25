@@ -3,7 +3,7 @@
 ## Unreleased
 
 ### Breaking Changes
-- `UccLib::finalize`, `UccTeam::destroy`, `UccLibMulti::finalize`, `UccContextMulti::destroy` and `UccTeamMulti::destroy` take `self`, so a released handle can no longer be used. Before, using a `UccLib` or `UccTeam` after releasing it, for example with `UccContext::new(lib)` or `team.size()`, crashed from safe code. `UccContextMulti::destroy` now returns UCC's status.
+- `UccLib::finalize`, `UccTeam::destroy`, `UccLibMulti::finalize`, `UccContextMulti::destroy` and `UccTeamMulti::destroy` take `self`, so a released handle can no longer be used. Before, using a `UccLib` or `UccTeam` after releasing it, for example with `UccContext::new(lib)` or `team.size()`, crashed from safe code. `UccContextMulti::destroy` now returns UCC's status. `UccTeamMulti::destroy` returns UCC's status instead of always `ErrTimedOut`.
 - `UccTeam::destroy` returns `ErrInvalidParam` if other clones of the team exist, as `UccLib::finalize` does. It used to return `Ok(())` without destroying the team.
 - `UccCollective::finalize` and `UccCollectiveRequest::finalize` take `self`, so a finalized collective can no longer be used. Before, any call after `finalize()` except `is_valid()`, `coll_type()` or another `finalize()` dereferenced a null pointer from safe code. `is_valid()` is removed, because it would always be true. To migrate, drop the `mut` from the binding.
 - `UccContextType` is the native enum replacing `ucc_context_type_t` in `UccContextParams::with_type()` and `UccContextAttrs::context_type()` (#36).
@@ -31,7 +31,7 @@
 - `handle()` on `UccLibConfig`, `UccLib`, `UccContext`, `UccTeam`, and `UccMemHandle` is now `pub(crate)` (`UccMemHandle::handle` is test-only); the bindgen handle types (`ucc_lib_h`, `ucc_lib_config_h`, `ucc_context_h`, `ucc_team_h`, `ucc_mem_map_mem_h`) no longer appear in public signatures.
 
 ### Features
-- `UccLib::finalize(&mut self) -> Result<(), UccStatus>`: explicit, fallible teardown of the library handle (#25). Rejected with an error while other `UccLib` clones exist or after a prior finalize; `Drop` still auto-finalizes when `finalize()` was not called.
+- `UccLib::finalize(self) -> Result<(), UccStatus>`: explicit, fallible teardown of the library handle (#25). Rejected with an error while other `UccLib` clones exist; `Drop` still auto-finalizes when `finalize()` was not called.
 
 ### Documentation
 - Document the buffer-lifetime requirement on the `UccTeam` convenience collectives (`allreduce`, `allgather`, `bcast`, `reduce`, `gather`, `scatter`, `alltoall`, `reduce_scatter`) and on `CollectiveBuilder`: the buffer slices must outlive the returned request, which the `'a` lifetime enforces (#48)
@@ -45,7 +45,7 @@
 - Add edge-case tests for allgather_counts: `allgather_counts_zero_send_elems` and `allgather_counts_single_rank` (#49)
 
 ### Fixes
-- When UCC fails to destroy a `UccTeam`, its context is leaked. It used to be destroyed while the team was still live, which UCC forbids.
+- When creating a `UccTeam` fails or times out, or UCC fails to destroy one, its context is leaked. It used to be destroyed while the team was still live, which UCC forbids.
 - `CollectiveBuilder::init` checks its arguments before calling UCC. Safe code could make UCC read and write outside the slices, or crash, with a count larger than the buffer, counts that disagree, a `with_src` broadcast on a non-root rank, a GatherV, ScatterV or AlltoallV, or an invalid `with_dtype_raw` value. These now return `ErrInvalidParam` (`ErrNotSupported` for the V types). See the `CollectiveBuilder` docs for the count each collective expects.
 - Dropping a persistent `UccCollective` that was posted again and is still running no longer tries to finalize it.
 - `CollectiveBuilder::init` refuses the timeout and memory-handle flags, because the builder cannot set the arguments they need, and `with_flags` no longer clears the flag set by `with_inplace`.

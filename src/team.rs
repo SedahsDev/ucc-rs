@@ -248,6 +248,9 @@ impl UccTeam {
                 break;
             }
             if test_status != crate::bindings::ucc_status_t_UCC_INPROGRESS {
+                // ucc.h: the caller must destroy a team whose creation failed.
+                // Dropping it also leaks the context if UCC refuses.
+                drop(UccTeamInner { handle: team, ctx });
                 return Err(UccStatus::from_raw(test_status));
             }
             // Progress the context while waiting
@@ -256,7 +259,8 @@ impl UccTeam {
                 // UCC documents ucc_team_destroy as invalid while
                 // ucc_team_create_post is in progress (ucc.h:1589-1595).
                 // Intentionally leak this incomplete handle rather than invoke
-                // undefined behavior; the process/library owns cleanup at exit.
+                // undefined behavior, and its context, which must outlive it.
+                std::mem::forget(ctx);
                 return Err(UccStatus::Known(UccError::ErrTimedOut));
             }
             std::thread::sleep(std::time::Duration::from_micros(100));
@@ -1438,6 +1442,56 @@ mod tests {
             assert_eq!(clone.destroy(), refused);
             assert_eq!(team.size(), Ok(1));
             assert_eq!(team.destroy(), Ok(()));
+        }
+
+        unsafe extern "C" fn oob_allgather(
+            _send: *mut std::ffi::c_void,
+            _recv: *mut std::ffi::c_void,
+            _len: usize,
+            info: *mut std::ffi::c_void,
+            request: *mut *mut std::ffi::c_void,
+        ) -> i32 {
+            *request = info;
+            0
+        }
+        unsafe extern "C" fn oob_never_done(_request: *mut std::ffi::c_void) -> i32 {
+            crate::bindings::ucc_status_t_UCC_INPROGRESS
+        }
+        unsafe extern "C" fn oob_fails(_request: *mut std::ffi::c_void) -> i32 {
+            crate::bindings::ucc_status_t_UCC_ERR_NO_MESSAGE
+        }
+        unsafe extern "C" fn oob_free(_request: *mut std::ffi::c_void) -> i32 {
+            0
+        }
+
+        #[test]
+        fn failed_creation_keeps_the_context_alive() {
+            let timed_out = UccStatus::Known(UccError::ErrTimedOut);
+            let failed = UccStatus::Known(UccError::ErrNoMessage);
+            for (req_test, expected) in [
+                (oob_never_done as unsafe extern "C" fn(_) -> _, timed_out),
+                (oob_fails, failed),
+            ] {
+                let lib = UccLib::init().unwrap();
+                let ctx = UccContext::new(lib.clone()).unwrap();
+                let mut params = UccTeamParams::default();
+                params
+                    .with_team_size(2)
+                    .with_ep(0)
+                    .with_create_timeout(std::time::Duration::from_millis(20))
+                    .with_oob(UccOobColl {
+                        allgather: Some(oob_allgather),
+                        req_test: Some(req_test),
+                        req_free: Some(oob_free),
+                        coll_info: std::ptr::NonNull::dangling().as_ptr(),
+                        n_oob_eps: 2,
+                        oob_ep: 0,
+                    });
+                assert_eq!(UccTeam::with_params(ctx, params).err(), Some(expected));
+                // The leaked context still holds the library.
+                let refused = Err(UccStatus::Known(UccError::ErrInvalidParam));
+                assert_eq!(lib.finalize(), refused);
+            }
         }
 
         #[test]

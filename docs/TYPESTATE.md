@@ -155,7 +155,8 @@ Implemented in `src/typestate.rs` (wired from `lib.rs`).
   owner and returns `Err` if clones remain (finalization defers to the last drop).
 - `UccTeamMulti::destroy`/Drop destroy with a **bounded INPROGRESS retry loop**
   that progresses the context (UCC forbids `ucc_context_destroy` while a team is
-  live). If it can't finish in time it **leaks both team+context** (never
+  live). If UCC refuses or does not finish in time, `destroy` returns UCC's
+  status and it **leaks both team+context** (never
   destroys the context while the team is live — that's a UCC use-after-free).
 
 ## Out of scope / open
