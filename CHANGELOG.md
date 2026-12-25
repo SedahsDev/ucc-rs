@@ -42,6 +42,7 @@
 - Add edge-case tests for allgather_counts: `allgather_counts_zero_send_elems` and `allgather_counts_single_rank` (#49)
 
 ### Fixes
+- Require bindgen 0.72.1. With libclang 22, older bindgen emits an opaque `ucc_coll_req` (`_address: u8`, no `status`), so `UCC_GENERATE_BINDINGS=1` failed to compile. The committed bindings are unchanged.
 - `build.rs` no longer runs bindgen on a normal build and can never write into `src/`: the committed `src/bindings.rs` (UCC 1.9.0) is the default compile path, copied into `OUT_DIR` (#26)
 - Bindings regeneration is opt-in via `UCC_GENERATE_BINDINGS=1`, emits into `OUT_DIR` only, and fails loudly if bindgen fails; `UCC_UPDATE_COMMITTED_BINDINGS` is removed and `UCC_USE_PREGENERATED_BINDINGS` is a no-op alias of the default (#26)
 - New `BINDINGS_UCC_VERSION` sentinel (`1.9.0`, exposed as `ucc::BINDINGS_UCC_VERSION`) records the UCC version of the committed bindings; header/sentinel mismatches trigger warnings naming both versions, checked by the build script and `bindings_version_tests` unit tests (#33)
