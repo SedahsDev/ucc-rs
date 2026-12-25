@@ -166,9 +166,11 @@ impl Drop for UccLibConfig {
     }
 }
 
-/// Internal shared state for UccLib — Rc-backed so clones share the
+/// Internal shared state for UccLib — Arc-backed so clones share the
 /// same C handle and `ucc_finalize` is called exactly once.
-/// Note: UCC handles are thread-local by design, so `Rc` (not `Arc`) is correct.
+/// Whether the handle may be shared across threads (`Send + Sync`) is gated
+/// on UCC's thread-safety contract (issue #70); the raw pointer currently
+/// keeps the handle `!Send + !Sync` regardless of Arc vs Rc.
 struct UccLibInner {
     handle: ucc_lib_h,
     finalized: std::cell::Cell<bool>,
@@ -178,17 +180,17 @@ struct UccLibInner {
 ///
 /// Represents an initialized UCC library instance. Automatically calls
 /// `ucc_finalize` on drop, releasing all associated resources.
-/// Cloneable — each clone shares the same underlying C handle via `Rc`,
+/// Cloneable — each clone shares the same underlying C handle via `Arc`,
 /// so `ucc_finalize` is called exactly once when the last clone is dropped.
 #[must_use = "Library handles should be kept alive or explicitly dropped"]
 pub struct UccLib {
-    inner: std::rc::Rc<UccLibInner>,
+    inner: std::sync::Arc<UccLibInner>,
 }
 
 impl Clone for UccLib {
     fn clone(&self) -> Self {
         Self {
-            inner: std::rc::Rc::clone(&self.inner),
+            inner: std::sync::Arc::clone(&self.inner),
         }
     }
 }
@@ -225,7 +227,7 @@ impl UccLib {
         check_status(status)?;
         // config is dropped here, releasing the config handle
         Ok(Self {
-            inner: std::rc::Rc::new(UccLibInner {
+            inner: std::sync::Arc::new(UccLibInner {
                 handle: lib,
                 finalized: std::cell::Cell::new(false),
             }),
@@ -244,8 +246,8 @@ impl UccLib {
     /// has already been finalized, it returns an error.
     #[must_use = "Result should be checked"]
     pub fn finalize(&mut self) -> Result<(), UccStatus> {
-        // Rc::get_mut returns None if any other clones exist.
-        let inner = std::rc::Rc::get_mut(&mut self.inner)
+        // Arc::get_mut returns None if any other clones exist.
+        let inner = std::sync::Arc::get_mut(&mut self.inner)
             .ok_or(UccStatus::Known(crate::UccError::ErrInvalidParam))?;
         if inner.finalized.get() {
             return Err(UccStatus::Known(crate::UccError::ErrInvalidParam));
@@ -297,10 +299,10 @@ impl UccLib {
 impl Drop for UccLib {
     fn drop(&mut self) {
         // ucc_finalize is single-shot; no INPROGRESS loop required.
-        // Rc ensures ucc_finalize is called exactly once — when the last
+        // Arc ensures ucc_finalize is called exactly once — when the last
         // UccLib clone is dropped. We also null the handle to guard against
-        // any edge case, though Rc::drop handles this correctly.
-        if let Some(inner) = std::rc::Rc::get_mut(&mut self.inner) {
+        // any edge case, though Arc::drop handles this correctly.
+        if let Some(inner) = std::sync::Arc::get_mut(&mut self.inner) {
             if inner.finalized.get() {
                 return;
             }

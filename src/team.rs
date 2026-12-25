@@ -134,9 +134,11 @@ impl Default for UccMemMapParams {
     }
 }
 
-/// Internal shared state for UccTeam — Rc-backed so clones share the
+/// Internal shared state for UccTeam — Arc-backed so clones share the
 /// same C handle and `ucc_team_destroy` is called exactly once.
-/// Note: UCC handles are thread-local by design, so `Rc` (not `Arc`) is correct.
+/// Whether the handle may be shared across threads (`Send + Sync`) is gated
+/// on UCC's thread-safety contract (issue #70); the raw pointer currently
+/// keeps the handle `!Send + !Sync` regardless of Arc vs Rc.
 struct UccTeamInner {
     handle: ucc_team_h,
     _ctx: UccContext,
@@ -146,17 +148,17 @@ struct UccTeamInner {
 ///
 /// Teams define groups of processes that participate in collective operations.
 /// Holds a reference to the [`UccContext`] that created it. Cloneable — each
-/// clone shares the same underlying C handle via `Rc`,
+/// clone shares the same underlying C handle via `Arc`,
 /// so `ucc_team_destroy` is called exactly once when the last clone is dropped.
 #[must_use = "Team handles should be kept alive or explicitly dropped"]
 pub struct UccTeam {
-    inner: std::rc::Rc<UccTeamInner>,
+    inner: std::sync::Arc<UccTeamInner>,
 }
 
 impl Clone for UccTeam {
     fn clone(&self) -> Self {
         Self {
-            inner: std::rc::Rc::clone(&self.inner),
+            inner: std::sync::Arc::clone(&self.inner),
         }
     }
 }
@@ -224,7 +226,7 @@ impl UccTeam {
         }
 
         Ok(Self {
-            inner: std::rc::Rc::new(UccTeamInner {
+            inner: std::sync::Arc::new(UccTeamInner {
                 handle: team,
                 _ctx: ctx,
             }),
@@ -303,7 +305,7 @@ impl UccTeam {
     /// * `Err(UccStatus)` — final status from `ucc_team_destroy` when it did
     ///   not reach `UCC_OK` (an error code, or `UCC_INPROGRESS` at the cap)
     pub fn destroy(&mut self) -> Result<(), UccStatus> {
-        let handle = std::rc::Rc::get_mut(&mut self.inner)
+        let handle = std::sync::Arc::get_mut(&mut self.inner)
             .map(|inner| std::mem::replace(&mut inner.handle, std::ptr::null_mut()))
             .filter(|h| !h.is_null());
         let h = match handle {
@@ -971,7 +973,7 @@ impl Drop for UccTeam {
     fn drop(&mut self) {
         // Rc ensures ucc_team_destroy is called exactly once — when the last
         // UccTeam clone is dropped.
-        let handle = std::rc::Rc::get_mut(&mut self.inner)
+        let handle = std::sync::Arc::get_mut(&mut self.inner)
             .map(|inner| std::mem::replace(&mut inner.handle, std::ptr::null_mut()))
             .filter(|h| !h.is_null());
         if let Some(h) = handle {

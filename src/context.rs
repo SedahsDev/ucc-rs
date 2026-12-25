@@ -139,9 +139,11 @@ impl Drop for UccContextConfig {
     }
 }
 
-/// Internal shared state for UccContext — Rc-backed so clones share the
+/// Internal shared state for UccContext — Arc-backed so clones share the
 /// same C handle and `ucc_context_destroy` is called exactly once.
-/// Note: UCC handles are thread-local by design, so `Rc` (not `Arc`) is correct.
+/// Whether the handle may be shared across threads (`Send + Sync`) is gated
+/// on UCC's thread-safety contract (issue #70); the raw pointer currently
+/// keeps the handle `!Send + !Sync` regardless of Arc vs Rc.
 struct UccContextInner {
     handle: ucc_context_h,
     _lib: UccLib,
@@ -152,17 +154,17 @@ struct UccContextInner {
 /// Represents a UCC communication context — the primary resource for
 /// creating teams and running collective operations. Holds a reference
 /// to the [`UccLib`] that created it, keeping the library alive.
-/// Cloneable — each clone shares the same underlying C handle via `Rc`,
+/// Cloneable — each clone shares the same underlying C handle via `Arc`,
 /// so `ucc_context_destroy` is called exactly once when the last clone is dropped.
 #[must_use = "Context handles should be kept alive or explicitly dropped"]
 pub struct UccContext {
-    inner: std::rc::Rc<UccContextInner>,
+    inner: std::sync::Arc<UccContextInner>,
 }
 
 impl Clone for UccContext {
     fn clone(&self) -> Self {
         Self {
-            inner: std::rc::Rc::clone(&self.inner),
+            inner: std::sync::Arc::clone(&self.inner),
         }
     }
 }
@@ -194,7 +196,7 @@ impl UccContext {
         }
         // config is dropped here, releasing the context config handle
         Ok(Self {
-            inner: std::rc::Rc::new(UccContextInner {
+            inner: std::sync::Arc::new(UccContextInner {
                 handle: context,
                 _lib: lib,
             }),
@@ -259,7 +261,7 @@ impl Drop for UccContext {
     fn drop(&mut self) {
         // Rc ensures ucc_context_destroy is called exactly once — when the last
         // UccContext clone is dropped.
-        let handle = std::rc::Rc::get_mut(&mut self.inner)
+        let handle = std::sync::Arc::get_mut(&mut self.inner)
             .map(|inner| std::mem::replace(&mut inner.handle, std::ptr::null_mut()))
             .filter(|h| !h.is_null());
         if let Some(h) = handle {
