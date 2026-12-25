@@ -28,6 +28,10 @@ jobs:
       # (there is no UCC_GENERATE_BINDINGS / regeneration in CI). CI links
       # the real libucc built above against those committed bindings.
       UCC_USE_PREGENERATED_BINDINGS: 1
+      # Some hosted runners expose an RDMA device on which UCX 1.16 cannot
+      # create a worker (ibv_create_srq: Operation not supported). The tests
+      # run on one host and need no network hardware.
+      UCX_TLS: tcp,self,sm
     steps:
       - uses: actions/checkout@v4
 
