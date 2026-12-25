@@ -1,6 +1,6 @@
 # Multi-mode typestate for `UccLib` / `UccContext` / `UccTeam` (design for #72)
 
-Status: IMPLEMENTED (branch `docs/issue-72-typestate-design`) — see `src/typestate.rs`. Design ack: Option B + team Option 1. See Implementation notes for deviations.
+Status: IMPLEMENTED in `src/typestate.rs`, as Option B with team option 1. See the implementation notes for differences.
 Follow-up to #70 (`Rc -> Arc`, merged). Handles are currently `!Send + !Sync`
 (raw `ucc_*_h` pointer fields; `finalized: Cell<bool>`).
 
@@ -116,51 +116,31 @@ in which case option 2.
   with an internal post lock, #189 drops the manual impl but the lock moves
   into the team). #189 and this issue must be planned together.
 
-## Implementation notes (deviations from the proposal)
+## Implementation notes
 
-Implemented in `src/typestate.rs` (wired from `lib.rs`).
+The design above is the original proposal. The code in `src/typestate.rs`
+differs from it as follows.
 
-- `UccLibMulti`: `Arc<UccLibMultiInner>`, `Send + Sync + Clone`,
-  `finalize(self)` + Drop, `init_multi()`, `context()`. No `AtomicBool` is
-  needed, because only the last owner releases the handle.
-- `UccContextMulti` / `UccTeamMulti`: owned (not `Arc`), `Send` + `!Sync`, NOT
-  `Clone` (single-owner; an `Arc`-clone would imply `Sync`, which we do not
-  assert for context/team). The team is Option 1 (`Send`, `!Sync`, caller
-  serializes posts). The context is `Send` + `!Sync`, NOT asserted `Sync` —
-  deliberately conservative (UCC doesn't clearly document concurrent context
-  ops; and via `Arc`, `Send` would force `Sync`, so we avoid `Arc` here to keep
-  `!Sync`). Deviation from the proposal's "context Sync TBD / send first":
-  we ship `Send` only, non-Clone, rather than assert unverified `Sync`.
-- `init_multi_lib()` creates the lib with `UCC_THREAD_MULTIPLE` params, then
-  **verifies the granted mode** by reading `ucc_lib_get_attr(THREAD_MODE)`
-  back (mask bit 1 only — masks >= 4 return ErrNotSupported, so don't OR them).
-  `ucc_init_version` can downgrade to SINGLE and still return OK when no capable
-  CL is available, so a non-MULTIPLE result is finalized and returned as
-  `Err(ErrInvalidParam)` — we never hand out Send/Sync handles for a SINGLE lib.
-  The mask=1 read reflects the granted mode. Caveat: some UCC 1.9.0 builds
-  downreport Single for a Multi-requested lib even when a capable provider
-  exists; in that case this gate returns Err (refusing to expose Send/Sync) —
-  correct but could be a false negative that disables Multi. A
-  MULTIPLE-capable UCC/CI job is needed to positively confirm the gate is not a
-  false negative; the tests here cover ownership and release on one thread,
-  in whatever mode UCC grants.
-- `UccLibMulti::context()` **requires an explicitly SHARED context type** (mask
-  set AND `type_ == UCC_CONTEXT_SHARED`), else `Err(ErrInvalidParam)`. The
-  default/EXCLUSIVE context is forced by UCC to SINGLE + non-thread-safe progress
-  even under a MULTIPLE lib, which would make the `Send` handle unsound — so it
-  is rejected; callers must use `UccContextParams::with_type(Shared)`.
-- `UccLibMulti` finalizes **exactly once** in `Drop for UccLibMultiInner` (Arc
-  strong-count 0), not via `Arc::get_mut` on the wrapper — so concurrent drops
-  of clones can't skip finalize. `finalize(self)` reports the status to the last
-  owner and returns `Err` if clones remain (finalization defers to the last drop).
-- `UccTeamMulti::destroy`/Drop destroy with a **bounded INPROGRESS retry loop**
-  that progresses the context (UCC forbids `ucc_context_destroy` while a team is
-  live). If UCC refuses or does not finish in time, `destroy` returns UCC's
-  status and it **leaks both team+context** (never
-  destroys the context while the team is live — that's a UCC use-after-free).
+- The Multi types wrap `UccLib`, `UccContext` and `UccTeam`, so creation and
+  teardown exist once. The auto-trait leak described above does not occur,
+  because the `unsafe impl`s are on the wrappers. The wrappers never give out
+  the wrapped handle: a clone of it could stay behind on another thread.
+- `UccContextMulti` and `UccTeamMulti` are `Send`, but not `Sync` or `Clone`.
+  UCC forbids concurrent collective calls on one team (they update its sequence
+  number without a lock), and does not document concurrent use of a context.
+- `UccTeamMulti::init` and `init_and_post` return a `UccCollectiveMulti` that
+  borrows the team. The team therefore cannot move while a collective exists.
+  A collective abandoned while running leaks a clone of the team, which then
+  is never destroyed.
+- `UccLibMulti::init_multi` checks the granted mode, because UCC reports success
+  even if it grants less. UCC grants `UCC_THREAD_MULTIPLE` only if the UCX it
+  loads was built with `--enable-mt`. Ordinary single-threaded use needs no
+  such UCX.
+- `UccLibMulti::context` refuses an exclusive context, which is the default. UCC
+  runs those in single-threaded mode whatever the library was granted.
+- `UCC_RS_TEST_REQUIRE_MT=1` makes the threaded tests fail, not skip, where UCC
+  grants no multi-threaded mode. CI sets it.
 
 ## Out of scope / open
 - FUNNELED: currently mapped to Single; if FUNNELED should be its own mode
   (all-calls-one-thread, so arguably not shareable either) — decide separately.
-- Whether to refactor the shared inner vs. duplicate it for Multi (Option B
-  cost) — decide with the A/B choice.

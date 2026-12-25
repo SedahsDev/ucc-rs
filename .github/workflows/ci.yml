@@ -32,6 +32,9 @@ jobs:
       # create a worker (ibv_create_srq: Operation not supported). The tests
       # run on one host and need no network hardware.
       UCX_TLS: tcp,self,sm
+      # Fail, not skip, the threaded tests if UCX was built without
+      # multi-threading support.
+      UCC_RS_TEST_REQUIRE_MT: 1
     steps:
       - uses: actions/checkout@v4
 

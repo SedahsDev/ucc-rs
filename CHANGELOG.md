@@ -18,7 +18,7 @@
 - `UccEeType` is the native enum replacing `ucc_ee_type_t` (#32).
 - `UccEvent` replaces raw `ucc_ev_t` in public signatures; `as_ptr()`, `as_raw()`, and `from_raw()` are now `pub(crate)` (#32).
 - `UccExecutionEngine::{handle, as_raw}()` and the raw-event setters `set_event_raw`/`ack_event_raw` are now `pub(crate)`, so raw execution-engine handles and events no longer appear in public signatures (#32).
-- Wrap collective.rs FFI types: `UccEvent` and `UccExecutionEngine` replace raw `ucc_ev_t`/`ucc_ee_h` in `Collective::triggered_post()` signatures; `as_raw()` on `UccCollectiveType`, `UccReductionOp`, `DataType` is `pub(crate)`; `request()` on `UccCollective`/`UccCollectiveRequest` is `pub(crate)` (#38)
+- Wrap collective.rs FFI types: `UccEvent` and `UccExecutionEngine` replace raw `ucc_ev_t`/`ucc_ee_h` in `Collective::triggered_post()` signatures; `as_raw()` on `UccCollectiveType`, `UccReductionOp`, `DataType` is `pub(crate)`; `UccCollective::request()` is removed (#38)
 - `UccPostOrdering` is the native enum replacing `ucc_post_ordering_t` in public signatures.
 - `UccOobColl` is the native wrapper replacing raw `ucc_oob_coll_t` and its context alias `ucc_context_oob_coll_t` in public signatures.
 - `UccTeamParams` replaces raw team parameters in public signatures; `inner_mut()` is removed in favor of typed setters.
@@ -32,6 +32,9 @@
 - `handle()` on `UccLibConfig`, `UccLib`, `UccContext`, `UccTeam`, and `UccMemHandle` is now `pub(crate)` (`UccMemHandle::handle` is test-only); the bindgen handle types (`ucc_lib_h`, `ucc_lib_config_h`, `ucc_context_h`, `ucc_team_h`, `ucc_mem_map_mem_h`) no longer appear in public signatures.
 
 ### Features
+- `UccTeamMulti::init` and `init_and_post` run collectives, so a team can now be used from several threads. They return `UccCollectiveMulti`, which borrows the team. `UccTeamMulti` also has `progress`, `size` and `ep`.
+- `UccContext::destroy` destroys the context and reports UCC's status.
+- `UccLibAttrField::bits` gives the mask for one field, for `UccLib::get_attr`.
 - `CollectiveBuilder` needs only the buffers a rank uses, so Barrier, FanIn and FanOut need none.
 - `UccCollective::buffers_mut` gives access to the buffers between the posts of a persistent collective.
 - `UccLib::finalize(self) -> Result<(), UccStatus>`: explicit, fallible teardown of the library handle (#25). Rejected with an error while other `UccLib` clones exist; `Drop` still auto-finalizes when `finalize()` was not called.
@@ -40,6 +43,7 @@
 - README states UCC 1.9.0 as the supported version (bindings baseline and CI-tested); add `BINDINGS.md` documenting that committed `src/bindings.rs` is the source of truth and when to rerun bindgen (#20)
 
 ### CI
+- The unit-test job fails if its UCX cannot run UCC in multi-threaded mode, so the threaded tests are never skipped there.
 - Build a sha256-pinned UCC 1.9.0 from source (tag-archive tarball, `actions/cache` keyed on version + hash) instead of best-effort `libucc-dev || true`; clippy and `cargo test --lib` / `--doc` are hard gates with no `|| true` / `::warning::` swallowing; CI uses committed bindings (no bindgen) and links the built libucc; an explicitly-labelled offline-bindings `cargo check` job covers the bindings-only path (#35, #62)
 - Drop the optional `ucx-sys` path dependency (`../ucx-rs`) and its `ucx-integration` feature: no code referenced it, but cargo still tried to resolve the path on every invocation, failing both CI jobs (including the offline-bindings `cargo check`) before the fmt/clippy/test gates could run; this also ends the recurring `Cargo.lock` churn noted in #66 (#67)
 
@@ -58,7 +62,7 @@
 - Bindings regeneration is opt-in via `UCC_GENERATE_BINDINGS=1`, emits into `OUT_DIR` only, and fails loudly if bindgen fails; `UCC_UPDATE_COMMITTED_BINDINGS` is removed and `UCC_USE_PREGENERATED_BINDINGS` is a no-op alias of the default (#26)
 - New `BINDINGS_UCC_VERSION` sentinel (`1.9.0`, exposed as `ucc::BINDINGS_UCC_VERSION`) records the UCC version of the committed bindings; header/sentinel mismatches trigger warnings naming both versions, checked by the build script and `bindings_version_tests` unit tests (#33)
 - `UccTeam::drop` now properly handles `UCC_INPROGRESS` from `ucc_team_destroy` by looping with context progress.
-- Add safe status helpers (raw_status, is_complete, is_in_progress, check) to UccCollective and UccCollectiveRequest; mark request() as pub(crate)
+- Add safe status helpers (raw_status, is_complete, is_in_progress, check) to UccCollective
 - Fix `UccTeam::drop` to re-drive `ucc_team_destroy` on `UCC_INPROGRESS`; add fallible `UccTeam::destroy()` for explicit teardown
 - Fix CollectiveBuilder allgather truncation: add with_dst_count() to express asymmetric src/dst counts
 - fix(#17): correct UCC status classification in collective `test()` and the status helpers (`UCC_INPROGRESS`/`UCC_OPERATION_INITIALIZED` = in progress, negative = error, `UCC_ERR_NO_MESSAGE` no longer special-cased) and finalize completed-or-errored requests on drop instead of leaking them
@@ -131,7 +135,7 @@ match req.check() {
 }
 ```
 
-The methods `is_complete()`, `is_in_progress()`, `raw_status()`, and `check()` are available on both `UccCollective` and `UccCollectiveRequest`.
+The methods `is_complete()`, `is_in_progress()`, `raw_status()`, and `check()` are available on `UccCollective`.
 
 **Summary of Replacements**
 

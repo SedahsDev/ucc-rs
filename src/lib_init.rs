@@ -324,13 +324,6 @@ impl UccLib {
 #[must_use = "Library params should be used to initialize the library"]
 pub struct UccLibParams(ucc_lib_params);
 
-impl UccLibParams {
-    /// Raw params (crate-internal; used by the #72 Multi typestate).
-    pub(crate) fn raw(&self) -> &ucc_lib_params {
-        &self.0
-    }
-}
-
 impl Default for UccLibParams {
     fn default() -> Self {
         // Safety: ucc_lib_params is a POD struct with no pointers or discriminants
@@ -392,6 +385,11 @@ impl UccLibAttrField {
     pub const REDUCTION_TYPES: Self = Self(4);
     /// Collective sync type.
     pub const SYNC_TYPE: Self = Self(8);
+
+    /// The mask to pass to [`UccLib::get_attr`] for this field alone.
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
 }
 
 impl std::ops::BitOr for UccLibAttrField {
