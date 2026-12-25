@@ -131,15 +131,32 @@ Implemented in `src/typestate.rs` (wired from `lib.rs`).
   ops; and via `Arc`, `Send` would force `Sync`, so we avoid `Arc` here to keep
   `!Sync`). Deviation from the proposal's "context Sync TBD / send first":
   we ship `Send` only, non-Clone, rather than assert unverified `Sync`.
-- `init_multi_lib()` creates the lib with `UCC_THREAD_MULTIPLE` params and
-  TRUSTS `ucc_init_version` honoring them (same mechanism as the Single API's
-  `with_thread_mode(Multi)`). It does NOT gate on a read-back via
-  `ucc_lib_get_attr(THREAD_MODE)`, because that read is unreliable in this UCC
-  build (returns Single even for Multi-requested libs; masks >=4 return
-  ErrNotSupported) and would false-negative. Known limitation: a reliable
-  read-back / assertion that the created lib is truly Multi is a follow-up
-  (needs a working get_attr path or a UCC-side fix). If a UCC build ignored
-  thread_mode entirely, the Single API's Multi path would be affected too.
+- `init_multi_lib()` creates the lib with `UCC_THREAD_MULTIPLE` params, then
+  **verifies the granted mode** by reading `ucc_lib_get_attr(THREAD_MODE)`
+  back (mask bit 1 only — masks >= 4 return ErrNotSupported, so don't OR them).
+  `ucc_init_version` can downgrade to SINGLE and still return OK when no capable
+  CL is available, so a non-MULTIPLE result is finalized and returned as
+  `Err(ErrInvalidParam)` — we never hand out Send/Sync handles for a SINGLE lib.
+  The mask=1 read reflects the granted mode. Caveat: some UCC 1.9.0 builds
+  downreport Single for a Multi-requested lib even when a capable provider
+  exists; in that case this gate returns Err (refusing to expose Send/Sync) —
+  correct but could be a false negative that disables Multi. A
+  MULTIPLE-capable UCC/CI job is needed to positively confirm the gate is not a
+  false negative; in such an env the Multi success-path tests run (here they
+  skip loudly and env-independent null-handle tests cover the guards).
+- `UccLibMulti::context()` **requires an explicitly SHARED context type** (mask
+  set AND `type_ == UCC_CONTEXT_SHARED`), else `Err(ErrInvalidParam)`. The
+  default/EXCLUSIVE context is forced by UCC to SINGLE + non-thread-safe progress
+  even under a MULTIPLE lib, which would make the `Send` handle unsound — so it
+  is rejected; callers must use `UccContextParams::with_type(Shared)`.
+- `UccLibMulti` finalizes **exactly once** in `Drop for UccLibMultiInner` (Arc
+  strong-count 0), not via `Arc::get_mut` on the wrapper — so concurrent drops
+  of clones can't skip finalize. `finalize()` is the unique-owner fast path and
+  returns `Err` if clones remain (finalization defers to the last drop).
+- `UccTeamMulti::destroy`/Drop destroy with a **bounded INPROGRESS retry loop**
+  that progresses the context (UCC forbids `ucc_context_destroy` while a team is
+  live). If it can't finish in time it **leaks both team+context** (never
+  destroys the context while the team is live — that's a UCC use-after-free).
 
 ## Out of scope / open
 - FUNNELED: currently mapped to Single; if FUNNELED should be its own mode
