@@ -339,24 +339,26 @@ impl<'a> UccCollectiveRequest<'a> {
         }
     }
 
-    /// Explicitly finalize the collective operation.
-    /// After calling this, the request is invalid and cannot be used.
-    /// Returns Ok(()) if finalized successfully, or if already finalized.
-    pub fn finalize(&mut self) -> Result<(), UccStatus> {
+    /// Finalize the collective and report UCC's status.
+    ///
+    /// Dropping a finished collective also finalizes it, but ignores the
+    /// status. If the collective is still running, UCC refuses and returns
+    /// `ErrInvalidParam`, and the UCC request is leaked as in `Drop`.
+    ///
+    /// This consumes the collective, so it cannot be used afterwards:
+    ///
+    /// ```compile_fail,E0382
+    /// fn use_after_finalize(request: ucc::collective::UccCollectiveRequest<'_>) {
+    ///     let _ = request.finalize();
+    ///     let _ = request.test();
+    /// }
+    /// ```
+    pub fn finalize(mut self) -> Result<(), UccStatus> {
+        // Leave null behind so that `Drop` does not finalize it again.
         let request = mem::replace(&mut self.request, std::ptr::null_mut());
-        if request.is_null() {
-            return Ok(()); // Already finalized
-        }
-        let status = unsafe {
-            // Safety: request is a valid collective request handle.
-            ucc_collective_finalize(request)
-        };
-        check_status(status)
-    }
-
-    /// Check if the request is still valid (has not been finalized).
-    pub fn is_valid(&self) -> bool {
-        !self.request.is_null()
+        // SAFETY: the handle came from ucc_collective_init, and only this
+        // method and `Drop` release it.
+        check_status(unsafe { ucc_collective_finalize(request) })
     }
 }
 
@@ -876,24 +878,26 @@ impl<'a> UccCollective<'a> {
         check_status(status)
     }
 
-    /// Explicitly finalize the collective operation.
-    /// After calling this, the request is invalid and cannot be used.
-    /// Returns Ok(()) if finalized successfully, or if already finalized.
-    pub fn finalize(&mut self) -> Result<(), UccStatus> {
+    /// Finalize the collective and report UCC's status.
+    ///
+    /// Dropping a finished collective also finalizes it, but ignores the
+    /// status. If the collective is still running, UCC refuses and returns
+    /// `ErrInvalidParam`, and the UCC request is leaked as in `Drop`.
+    ///
+    /// This consumes the collective, so it cannot be used afterwards:
+    ///
+    /// ```compile_fail,E0382
+    /// fn use_after_finalize(collective: ucc::collective::UccCollective<'_>) {
+    ///     let _ = collective.finalize();
+    ///     let _ = collective.test();
+    /// }
+    /// ```
+    pub fn finalize(mut self) -> Result<(), UccStatus> {
+        // Leave null behind so that `Drop` does not finalize it again.
         let request = mem::replace(&mut self.request, std::ptr::null_mut());
-        if request.is_null() {
-            return Ok(()); // Already finalized
-        }
-        let status = unsafe {
-            // Safety: request is a valid collective request handle.
-            ucc_collective_finalize(request)
-        };
-        check_status(status)
-    }
-
-    /// Check if the collective is still valid (has not been finalized).
-    pub fn is_valid(&self) -> bool {
-        !self.request.is_null()
+        // SAFETY: the handle came from ucc_collective_init, and only this
+        // method and `Drop` release it.
+        check_status(unsafe { ucc_collective_finalize(request) })
     }
 
     /// Get the raw request handle for internal use.
@@ -1430,34 +1434,31 @@ mod tests {
     }
 
     #[test]
-    fn test_collective_explicit_finalize() {
-        // This test verifies the finalize() API exists and is callable.
-        // Actual UCC execution requires live resources, so we test the API surface.
-        // Create a mock request structure to test finalize logic
-        let mut mock_request = UccCollectiveRequest::new(std::ptr::null_mut());
+    fn finalize_reports_success() {
+        let ctx = UccContext::new(UccLib::init().unwrap()).unwrap();
+        let team = UccTeam::new(ctx.clone()).unwrap();
+        let (send, mut recv) = ([7u8; 4], [0u8; 4]);
+        let request = team.allgather(&send, &mut recv, DataType::Uint8).unwrap();
+        while !request.test().unwrap() {
+            ctx.progress();
+        }
+        assert_eq!(request.finalize(), Ok(()));
+        assert_eq!(recv, send);
 
-        // Finalize on null request should return Ok
-        assert!(mock_request.finalize().is_ok());
-        assert!(!mock_request.is_valid());
+        let mut buf = [7u8; 4];
+        let builder = CollectiveBuilder::new(UccCollectiveType::Allreduce)
+            .with_inplace(&mut buf)
+            .with_count(4);
+        let collective = builder.init(&team).unwrap();
+        collective.post().unwrap();
+        while !collective.test().unwrap() {
+            ctx.progress();
+        }
+        assert_eq!(collective.finalize(), Ok(()));
 
-        // is_valid should return false for null request
-        assert!(!mock_request.is_valid());
-    }
-
-    #[test]
-    fn test_collective_is_valid() {
-        let mock_request = UccCollectiveRequest::new(std::ptr::null_mut());
-
-        assert!(!mock_request.is_valid());
-    }
-
-    #[test]
-    fn test_collective_auto_finalize() {
-        // Verify that Drop does not panic
-        let mock_request = UccCollectiveRequest::new(std::ptr::null_mut());
-
-        drop(mock_request);
-        // If we reach here, no panic occurred
+        // A collective that was never posted can be finalized too.
+        let builder = CollectiveBuilder::new(UccCollectiveType::Allreduce).with_inplace(&mut buf);
+        assert_eq!(builder.init(&team).unwrap().finalize(), Ok(()));
     }
 
     #[test]
