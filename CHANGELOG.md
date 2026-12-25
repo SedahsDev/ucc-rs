@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Breaking Changes
+- `UccLib::finalize`, `UccTeam::destroy`, `UccLibMulti::finalize`, `UccContextMulti::destroy` and `UccTeamMulti::destroy` take `self`, so a released handle can no longer be used. Before, using a `UccLib` or `UccTeam` after releasing it, for example with `UccContext::new(lib)` or `team.size()`, crashed from safe code. `UccContextMulti::destroy` now returns UCC's status.
+- `UccTeam::destroy` returns `ErrInvalidParam` if other clones of the team exist, as `UccLib::finalize` does. It used to return `Ok(())` without destroying the team.
 - `UccCollective::finalize` and `UccCollectiveRequest::finalize` take `self`, so a finalized collective can no longer be used. Before, any call after `finalize()` except `is_valid()`, `coll_type()` or another `finalize()` dereferenced a null pointer from safe code. `is_valid()` is removed, because it would always be true. To migrate, drop the `mut` from the binding.
 - `UccContextType` is the native enum replacing `ucc_context_type_t` in `UccContextParams::with_type()` and `UccContextAttrs::context_type()` (#36).
 - `UccContextParams` no longer exposes `inner_mut()`; use typed setters instead. `with_oob()` takes the native `UccOobColl` wrapper instead of raw `ucc_context_oob_coll_t` (#36).
@@ -43,6 +45,7 @@
 - Add edge-case tests for allgather_counts: `allgather_counts_zero_send_elems` and `allgather_counts_single_rank` (#49)
 
 ### Fixes
+- When UCC fails to destroy a `UccTeam`, its context is leaked. It used to be destroyed while the team was still live, which UCC forbids.
 - `CollectiveBuilder::init` checks its arguments before calling UCC. Safe code could make UCC read and write outside the slices, or crash, with a count larger than the buffer, counts that disagree, a `with_src` broadcast on a non-root rank, a GatherV, ScatterV or AlltoallV, or an invalid `with_dtype_raw` value. These now return `ErrInvalidParam` (`ErrNotSupported` for the V types). See the `CollectiveBuilder` docs for the count each collective expects.
 - Dropping a persistent `UccCollective` that was posted again and is still running no longer tries to finalize it.
 - `CollectiveBuilder::init` refuses the timeout and memory-handle flags, because the builder cannot set the arguments they need, and `with_flags` no longer clears the flag set by `with_inplace`.

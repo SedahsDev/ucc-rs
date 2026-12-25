@@ -176,7 +176,24 @@ impl Drop for UccLibConfig {
 /// behind a typestate (issue #70).
 struct UccLibInner {
     handle: ucc_lib_h,
-    finalized: std::cell::Cell<bool>,
+}
+
+impl UccLibInner {
+    /// Finalize the library unless that already happened.
+    fn release(&mut self) -> Result<(), UccStatus> {
+        let handle = std::mem::replace(&mut self.handle, std::ptr::null_mut());
+        if handle.is_null() {
+            return Ok(());
+        }
+        // SAFETY: the handle came from ucc_init_version and is released once.
+        check_status(unsafe { ucc_finalize(handle) })
+    }
+}
+
+impl Drop for UccLibInner {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
 }
 
 /// UCC library handle with RAII cleanup.
@@ -233,10 +250,7 @@ impl UccLib {
         check_status(status)?;
         // config is dropped here, releasing the config handle
         Ok(Self {
-            inner: std::sync::Arc::new(UccLibInner {
-                handle: lib,
-                finalized: std::cell::Cell::new(false),
-            }),
+            inner: std::sync::Arc::new(UccLibInner { handle: lib }),
         })
     }
 
@@ -245,30 +259,25 @@ impl UccLib {
         self.inner.handle
     }
 
-    /// Explicitly finalize the UCC library.
+    /// Finalize the library and report UCC's status.
     ///
-    /// This method requires exclusive access to the shared inner state. If
-    /// other `UccLib` clones exist, finalization is rejected. If the library
-    /// has already been finalized, it returns an error.
-    #[must_use = "Result should be checked"]
-    pub fn finalize(&mut self) -> Result<(), UccStatus> {
-        // Arc::get_mut returns None if any other clones exist.
-        let inner = std::sync::Arc::get_mut(&mut self.inner)
-            .ok_or(UccStatus::Known(crate::UccError::ErrInvalidParam))?;
-        if inner.finalized.get() {
-            return Err(UccStatus::Known(crate::UccError::ErrInvalidParam));
-        }
-        let handle = std::mem::replace(&mut inner.handle, std::ptr::null_mut());
-        if handle.is_null() {
-            return Ok(());
-        }
-        let status = unsafe {
-            // Safety: handle was validated non-null and is a valid lib handle.
-            ucc_finalize(handle)
-        };
-        check_status(status)?;
-        inner.finalized.set(true);
-        Ok(())
+    /// Dropping the last clone also finalizes the library, but ignores the
+    /// status. If other clones exist, this returns `ErrInvalidParam` and the
+    /// last clone finalizes the library when it drops. Every context holds a
+    /// clone.
+    ///
+    /// This consumes the handle, so it cannot be used afterwards:
+    ///
+    /// ```compile_fail,E0382
+    /// fn use_after_finalize(lib: ucc::lib_init::UccLib) {
+    ///     let _ = lib.finalize();
+    ///     let _ = lib.get_attr(1);
+    /// }
+    /// ```
+    pub fn finalize(self) -> Result<(), UccStatus> {
+        std::sync::Arc::into_inner(self.inner)
+            .ok_or(UccStatus::Known(crate::UccError::ErrInvalidParam))?
+            .release()
     }
 
     /// Query library attributes.
@@ -299,27 +308,6 @@ impl UccLib {
         };
         check_status(status)?;
         Ok(UccLibAttrs::from(attr))
-    }
-}
-
-impl Drop for UccLib {
-    fn drop(&mut self) {
-        // ucc_finalize is single-shot; no INPROGRESS loop required.
-        // Arc ensures ucc_finalize is called exactly once — when the last
-        // UccLib clone is dropped. We also null the handle to guard against
-        // any edge case, though Arc::drop handles this correctly.
-        if let Some(inner) = std::sync::Arc::get_mut(&mut self.inner) {
-            if inner.finalized.get() {
-                return;
-            }
-            let handle = std::mem::replace(&mut inner.handle, std::ptr::null_mut());
-            if !handle.is_null() {
-                unsafe {
-                    // Safety: handle was validated non-null and is a valid lib handle.
-                    ucc_finalize(handle);
-                }
-            }
-        }
     }
 }
 
@@ -619,6 +607,16 @@ mod tests {
             let _clone = lib.clone();
             assert!(!lib.handle().is_null());
             // lib dropped last — only its drop calls ucc_finalize
+        }
+
+        #[test]
+        fn finalize_needs_the_last_clone() {
+            let lib = UccLib::init().unwrap();
+            let clone = lib.clone();
+            let refused = Err(UccStatus::Known(UccError::ErrInvalidParam));
+            assert_eq!(clone.finalize(), refused);
+            assert!(lib.get_attr(UccLibAttrField::THREAD_MODE.0).is_ok());
+            assert_eq!(lib.finalize(), Ok(()));
         }
 
         #[test]

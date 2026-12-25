@@ -34,7 +34,6 @@
 //!   concurrent context ops; a team is single-owner). Callers needing `Sync`
 //!   serialize (option 1 / `Mutex<UccTeamMulti>`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -103,34 +102,30 @@ fn init_multi_lib() -> Result<ucc_lib_h, UccStatus> {
 
 struct UccLibMultiInner {
     handle: ucc_lib_h,
-    finalized: AtomicBool,
 }
 
 impl UccLibMultiInner {
-    /// Finalize at most once (guarded by the AtomicBool + null handle).
-    fn finalize_once(&mut self) {
-        if !self.finalized.swap(true, Ordering::AcqRel) {
-            let handle = std::mem::replace(&mut self.handle, std::ptr::null_mut());
-            if !handle.is_null() {
-                // Safety: non-null valid lib handle; single-shot finalize.
-                unsafe { ucc_finalize(handle) };
-            }
+    /// Finalize the library unless that already happened.
+    fn release(&mut self) -> Result<(), UccStatus> {
+        let handle = std::mem::replace(&mut self.handle, std::ptr::null_mut());
+        if handle.is_null() {
+            return Ok(());
         }
+        // SAFETY: the handle came from ucc_init_version and is released once.
+        check_status(unsafe { ucc_finalize(handle) })
     }
 }
 
 impl Drop for UccLibMultiInner {
     fn drop(&mut self) {
         // Runs when the Arc allocation's strong count hits 0 — exactly once,
-        // even if clones are dropped concurrently from multiple threads. This
-        // fixes the "leak when two clones drop together" issue (the old
-        // wrapper-based Arc::get_mut finalize could skip when count>1).
-        self.finalize_once();
+        // even if clones are dropped concurrently from multiple threads.
+        let _ = self.release();
     }
 }
 
 // Safety: under UCC_THREAD_MULTIPLE any thread may invoke UCC operations on the
-// library handle, and `finalized` is an AtomicBool, so the inner is shareable.
+// library handle, and only the last owner changes the inner.
 unsafe impl Send for UccLibMultiInner {}
 unsafe impl Sync for UccLibMultiInner {}
 
@@ -143,27 +138,32 @@ impl UccLibMulti {
     /// MULTIPLE (returns `Err` if UCC downgraded to SINGLE — see `init_multi_lib`).
     pub fn init_multi() -> Result<Self, UccStatus> {
         let handle = init_multi_lib()?;
-        Ok(UccLibMulti(Arc::new(UccLibMultiInner {
-            handle,
-            finalized: AtomicBool::new(false),
-        })))
+        Ok(UccLibMulti(Arc::new(UccLibMultiInner { handle })))
     }
 
     pub(crate) fn handle(&self) -> ucc_lib_h {
         self.0.handle
     }
 
-    /// Finalize the library if this is the unique owner. Returns `Err` if other
-    /// clones remain (finalization is deferred to the last clone's drop, which
-    /// runs `UccLibMultiInner::drop` exactly once). Exactly-once overall.
-    pub fn finalize(&mut self) -> Result<(), UccStatus> {
-        match Arc::get_mut(&mut self.0) {
-            Some(inner) => {
-                inner.finalize_once();
-                Ok(())
-            }
-            None => Err(UccStatus::Known(UccError::ErrInvalidParam)), // clones remain; deferred
-        }
+    /// Finalize the library and report UCC's status.
+    ///
+    /// Dropping the last clone also finalizes the library, but ignores the
+    /// status. If other clones exist, this returns `ErrInvalidParam` and the
+    /// last clone finalizes the library when it drops. Every context holds a
+    /// clone.
+    ///
+    /// This consumes the handle, so it cannot be used afterwards:
+    ///
+    /// ```compile_fail,E0382
+    /// fn use_after_finalize(lib: ucc::typestate::UccLibMulti) {
+    ///     let _ = lib.finalize();
+    ///     let _ = lib.clone();
+    /// }
+    /// ```
+    pub fn finalize(self) -> Result<(), UccStatus> {
+        Arc::into_inner(self.0)
+            .ok_or(UccStatus::Known(UccError::ErrInvalidParam))?
+            .release()
     }
 }
 
@@ -176,9 +176,6 @@ impl UccLibMulti {
     /// would make the resulting `Send` handle unsound — so EXCLUSIVE is rejected.
     /// Use `UccContextParams::with_type(UccContextType::Shared)`.
     pub fn context(&self, params: UccContextParams) -> Result<UccContextMulti, UccStatus> {
-        if self.handle().is_null() {
-            return Err(UccStatus::Known(UccError::ErrInvalidParam)); // finalized/null lib
-        }
         let p = params.raw();
         let type_mask_set = p.mask
             & crate::bindings::ucc_context_params_field_UCC_CONTEXT_PARAM_FIELD_TYPE as u64
@@ -233,15 +230,31 @@ pub struct UccContextMulti {
 }
 
 impl UccContextMulti {
-    /// Explicitly destroy the context (single-shot; last owner drops it).
-    /// Only valid when no team still holds this context (a team created from it
-    /// owns it and destroys the team before the context).
-    pub fn destroy(&mut self) {
-        if !self.handle.is_null() {
-            // Safety: non-null valid context handle.
-            unsafe { ucc_context_destroy(self.handle) };
-            self.handle = std::ptr::null_mut();
+    /// Destroy the context and report UCC's status.
+    ///
+    /// Dropping the context also destroys it, but ignores the status.
+    ///
+    /// This consumes the handle, so it cannot be used afterwards:
+    ///
+    /// ```compile_fail,E0382
+    /// fn use_after_destroy(context: ucc::typestate::UccContextMulti) {
+    ///     let _ = context.destroy();
+    ///     let _ = context.team(Default::default());
+    /// }
+    /// ```
+    pub fn destroy(mut self) -> Result<(), UccStatus> {
+        self.release()
+    }
+
+    /// Destroy the context unless that already happened.
+    fn release(&mut self) -> Result<(), UccStatus> {
+        let handle = std::mem::replace(&mut self.handle, std::ptr::null_mut());
+        if handle.is_null() {
+            return Ok(());
         }
+        // SAFETY: the handle came from ucc_context_create and is released once.
+        // A team owns its context and is destroyed before it.
+        check_status(unsafe { ucc_context_destroy(handle) })
     }
 
     /// Create a team owned by this context (consumes the context handle).
@@ -252,9 +265,6 @@ impl UccContextMulti {
     /// both are leaked (never destroy the context while the team is live).
     #[allow(non_upper_case_globals)]
     pub fn team(self, params: UccTeamParams) -> Result<UccTeamMulti, UccStatus> {
-        if self.handle.is_null() {
-            return Err(UccStatus::Known(UccError::ErrInvalidParam)); // destroyed/null context
-        }
         let ctx_handle = self.handle;
         let mut team: ucc_team_h = std::ptr::null_mut();
         let params_ptr: *const crate::bindings::ucc_team_params = params.raw();
@@ -323,7 +333,7 @@ impl Drop for UccContextMulti {
         // Destroy the context before dropping the library clone (Drop body runs
         // first, then fields; `_lib` drops after, finalizing the lib last).
         // Safe because a team that owns this context destroys the team first.
-        self.destroy();
+        let _ = self.release();
     }
 }
 
@@ -374,29 +384,36 @@ pub struct UccTeamMulti {
 }
 
 impl UccTeamMulti {
-    /// Explicitly destroy the team (retrying INPROGRESS with context progress),
-    /// then the owned context. Returns `Err` (handles intact) if it can't
-    /// destroy within the bound; caller must then `mem::forget` to leak.
-    pub fn destroy(&mut self) -> Result<(), UccStatus> {
-        if self.handle.is_null() {
-            if let Some(ctx) = self._ctx.take() {
-                drop(ctx);
-            }
+    /// Destroy the team and then its context.
+    ///
+    /// Dropping the team does the same, but ignores the result. If UCC does not
+    /// destroy the team, this returns `ErrTimedOut`, and the team and its
+    /// context are leaked.
+    ///
+    /// This consumes the handle, so it cannot be used afterwards:
+    ///
+    /// ```compile_fail,E0382
+    /// fn use_after_destroy(team: ucc::typestate::UccTeamMulti) {
+    ///     let _ = team.destroy();
+    ///     let _ = team.destroy();
+    /// }
+    /// ```
+    pub fn destroy(mut self) -> Result<(), UccStatus> {
+        self.release()
+    }
+
+    /// Destroy the team and its context unless that already happened.
+    fn release(&mut self) -> Result<(), UccStatus> {
+        let Some(ctx) = self._ctx.take() else {
             return Ok(());
+        };
+        if destroy_team_bounded(&mut self.handle, ctx.handle, TEAM_DESTROY_ITERS) {
+            return ctx.destroy();
         }
-        let ctx = self
-            ._ctx
-            .as_ref()
-            .map(|c| c.handle)
-            .unwrap_or(std::ptr::null_mut());
-        if destroy_team_bounded(&mut self.handle, ctx, TEAM_DESTROY_ITERS) {
-            if let Some(ctx) = self._ctx.take() {
-                drop(ctx); // team gone -> safe to destroy context
-            }
-            Ok(())
-        } else {
-            Err(UccStatus::Known(UccError::ErrTimedOut)) // intact; caller leaks
-        }
+        // The team is still live, and destroying its context now would be a
+        // use-after-free. Dropping the raw team handle leaks the team too.
+        std::mem::forget(ctx);
+        Err(UccStatus::Known(UccError::ErrTimedOut))
     }
 }
 
@@ -407,31 +424,7 @@ unsafe impl Send for UccTeamMulti {}
 
 impl Drop for UccTeamMulti {
     fn drop(&mut self) {
-        if self.handle.is_null() {
-            if let Some(ctx) = self._ctx.take() {
-                drop(ctx);
-            }
-            return;
-        }
-        let ctx = self
-            ._ctx
-            .as_ref()
-            .map(|c| c.handle)
-            .unwrap_or(std::ptr::null_mut());
-        if destroy_team_bounded(&mut self.handle, ctx, TEAM_DESTROY_ITERS) {
-            if let Some(ctx) = self._ctx.take() {
-                drop(ctx); // team destroyed -> safe to destroy context
-            }
-        } else {
-            // Could not destroy the team in time: LEAK both. Never destroy the
-            // context while the team is live (UAF), and don't destroy an
-            // incomplete team. The context is forgotten; the team handle is left
-            // intact — dropping the raw pointer does not destroy it, so it is
-            // leaked (not destroyed) on this path.
-            if let Some(ctx) = self._ctx.take() {
-                std::mem::forget(ctx);
-            }
-        }
+        let _ = self.release();
     }
 }
 
@@ -484,86 +477,79 @@ mod tests {
         }
     }
 
-    /// A Multi lib with a SHARED context can build a team and destroy it cleanly;
-    /// the default EXCLUSIVE params must be rejected (they'd force a SINGLE
-    /// context -> unsound Send handle). Skipped when the env can't provide a
-    /// MULTIPLE lib.
-    #[test]
-    fn context_requires_shared_and_team_destroy_smoke() {
-        let Ok(lib) = UccLibMulti::init_multi() else {
-            eprintln!("note: no MULTIPLE lib in this env (UCC downgraded to SINGLE); Multi success-path test skipped (guards covered by null_handles_rejected_without_ffi)");
-            return;
-        };
-        // Default (EXCLUSIVE) must be rejected.
-        let exclusive = crate::context::UccContextParams::default();
-        assert!(matches!(
-            lib.context(exclusive),
-            Err(UccStatus::Known(UccError::ErrInvalidParam))
-        ));
-        // Explicit SHARED is accepted; build a team and destroy it.
-        let mut shared = crate::context::UccContextParams::default();
-        shared.with_type(crate::context::UccContextType::Shared);
-        let Ok(ctx) = lib.context(shared) else {
-            return;
-        };
-        let mut team = ctx
-            .team(crate::team::UccTeamParams::default())
-            .expect("create team");
-        team.destroy().expect("destroy team");
+    /// A library to test the ownership rules with. UCC often grants only SINGLE
+    /// mode, and these tests stay on one thread, so any mode will do.
+    fn any_mode_lib() -> UccLibMulti {
+        UccLibMulti::init_multi().unwrap_or_else(|_| {
+            let lib = crate::lib_init::UccLib::init().unwrap();
+            let handle = lib.handle();
+            std::mem::forget(lib);
+            UccLibMulti(Arc::new(UccLibMultiInner { handle }))
+        })
     }
 
-    /// finalize with clones remaining returns Err and defers to the last drop
-    /// (no double finalize). Skipped when no MULTIPLE lib is available.
+    fn shared() -> UccContextParams {
+        let mut params = UccContextParams::default();
+        params.with_type(crate::context::UccContextType::Shared);
+        params
+    }
+
     #[test]
-    fn finalize_defers_with_clones_then_once() {
-        let Ok(mut lib) = UccLibMulti::init_multi() else {
-            eprintln!("note: no MULTIPLE lib in this env (UCC downgraded to SINGLE); deferred-finalize test skipped (guards covered by null_handles_rejected_without_ffi)");
-            return;
-        };
-        let clone = lib.clone();
-        assert!(
-            lib.finalize().is_err(),
-            "finalize with clones remaining must Err"
+    fn context_requires_the_shared_type() {
+        // The default is EXCLUSIVE, which would force a SINGLE context.
+        assert_eq!(
+            any_mode_lib().context(UccContextParams::default()).err(),
+            Some(UccStatus::Known(UccError::ErrInvalidParam))
         );
-        drop(clone); // not last -> no finalize
-        drop(lib); // last owner -> Inner::drop finalizes once (no panic/double)
     }
 
-    /// Env-independent: null-handle fakes (as after finalize/destroy) must be
-    /// rejected before any FFI, and finalize-with-clones must Err — no MULTIPLE
-    /// lib required. (Covers the guards and the finalize-Err path even when the
-    /// environment cannot create a MULTIPLE lib.)
     #[test]
-    fn null_handles_rejected_without_ffi() {
-        use std::ptr::null_mut;
-        let mut null_lib = UccLibMulti(Arc::new(UccLibMultiInner {
-            handle: null_mut(),
-            finalized: AtomicBool::new(false),
-        }));
-        let mut shared = crate::context::UccContextParams::default();
-        shared.with_type(crate::context::UccContextType::Shared);
-        // context() on a null/finalized lib must ErrInvalidParam (null guard), no FFI.
-        assert!(matches!(
-            null_lib.context(shared),
-            Err(UccStatus::Known(UccError::ErrInvalidParam))
-        ));
-        // finalize with clones -> Err (no FFI, null handle), then clean drop.
-        let clone = null_lib.clone();
-        assert!(null_lib.finalize().is_err());
-        drop(clone);
-        drop(null_lib); // last owner -> Inner::drop, null handle, no double finalize/panic
+    fn finalize_needs_the_last_clone() {
+        let refused = Err(UccStatus::Known(UccError::ErrInvalidParam));
+        let lib = any_mode_lib();
+        assert_eq!(lib.clone().finalize(), refused);
+        let context = lib.context(shared()).unwrap();
+        assert_eq!(lib.clone().finalize(), refused);
+        assert_eq!(context.destroy(), Ok(()));
+        assert_eq!(lib.finalize(), Ok(()));
+    }
 
-        // team() on a null/destroyed context must ErrInvalidParam (null guard), no FFI.
-        let null_ctx = UccContextMulti {
-            handle: null_mut(),
-            _lib: UccLibMulti(Arc::new(UccLibMultiInner {
-                handle: null_mut(),
-                finalized: AtomicBool::new(false),
-            })),
-        };
-        assert!(matches!(
-            null_ctx.team(crate::team::UccTeamParams::default()),
-            Err(UccStatus::Known(UccError::ErrInvalidParam))
-        ));
+    #[test]
+    fn destroying_or_dropping_a_team_releases_its_context() {
+        for explicit in [true, false] {
+            let lib = any_mode_lib();
+            let context = lib.context(shared()).unwrap();
+            let team = context.team(UccTeamParams::default()).unwrap();
+            if explicit {
+                assert_eq!(team.destroy(), Ok(()));
+            } else {
+                drop(team);
+            }
+            // The context held a clone of the library.
+            assert_eq!(lib.finalize(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn failed_team_destroy_keeps_the_context_alive() {
+        let refused = Err(UccStatus::Known(UccError::ErrInvalidParam));
+        for explicit in [true, false] {
+            let lib = any_mode_lib();
+            // UCC refuses to destroy a team whose state is not active, and
+            // reads nothing else. Zero is the first creation state.
+            let mut not_active = vec![0u64; 1024];
+            let team = UccTeamMulti {
+                handle: not_active.as_mut_ptr().cast(),
+                _ctx: Some(lib.context(shared()).unwrap()),
+            };
+            if explicit {
+                let timed_out = Err(UccStatus::Known(UccError::ErrTimedOut));
+                assert_eq!(team.destroy(), timed_out);
+            } else {
+                drop(team);
+            }
+            // The leaked context still holds the library.
+            assert_eq!(lib.finalize(), refused);
+        }
     }
 }

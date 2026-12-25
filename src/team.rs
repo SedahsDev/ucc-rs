@@ -144,7 +144,38 @@ impl Default for UccMemMapParams {
 /// behind a typestate (issue #70).
 struct UccTeamInner {
     handle: ucc_team_h,
-    _ctx: UccContext,
+    ctx: UccContext,
+}
+
+impl UccTeamInner {
+    /// Destroy the team unless that already happened, progressing the context
+    /// while UCC reports `UCC_INPROGRESS`.
+    fn release(&mut self) -> Result<(), UccStatus> {
+        let handle = std::mem::replace(&mut self.handle, std::ptr::null_mut());
+        if handle.is_null() {
+            return Ok(());
+        }
+        let mut status = ucc_team_destroy_safe(handle);
+        let mut iterations = 0;
+        while status == crate::bindings::ucc_status_t_UCC_INPROGRESS && iterations < 1000 {
+            self.ctx.progress();
+            iterations += 1;
+            status = ucc_team_destroy_safe(handle);
+        }
+        let result = check_status(status);
+        if result.is_err() {
+            // The team is still live, and UCC forbids destroying its context
+            // before it. Leak a reference so that the context stays alive.
+            std::mem::forget(self.ctx.clone());
+        }
+        result
+    }
+}
+
+impl Drop for UccTeamInner {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
 }
 
 /// UCC team handle with RAII cleanup.
@@ -232,10 +263,7 @@ impl UccTeam {
         }
 
         Ok(Self {
-            inner: std::sync::Arc::new(UccTeamInner {
-                handle: team,
-                _ctx: ctx,
-            }),
+            inner: std::sync::Arc::new(UccTeamInner { handle: team, ctx }),
         })
     }
 
@@ -272,7 +300,7 @@ impl UccTeam {
     /// underlying UCX worker does not advance UCC's state machine, so a
     /// successfully posted collective stays `UCC_INPROGRESS` forever without it.
     pub fn progress(&self) {
-        self.inner._ctx.progress();
+        self.inner.ctx.progress();
     }
 
     /// Query team attributes.
@@ -296,42 +324,30 @@ impl UccTeam {
         self.attr(fields)
     }
 
-    /// Explicitly destroy the team handle.
+    /// Destroy the team and report UCC's status.
     ///
-    /// Calls `ucc_team_destroy` in a loop while it returns `UCC_INPROGRESS`,
-    /// interleaving progress calls on the context to ensure completion.
+    /// Dropping the last clone also destroys the team, but ignores the status.
+    /// If other clones exist, this returns `ErrInvalidParam` and the last clone
+    /// destroys the team when it drops. A [`crate::collective::UccCollective`]
+    /// holds a clone.
     ///
-    /// After successful destroy, the internal handle is set to null to prevent
-    /// double-destroy. This method should be called when guaranteed teardown
-    /// is required; otherwise, `Drop` provides best-effort cleanup.
+    /// While UCC reports `UCC_INPROGRESS`, this progresses the context and
+    /// tries again, a limited number of times. If UCC still has not destroyed
+    /// the team, this returns its status, and the team and its context are
+    /// leaked.
     ///
-    /// # Returns
+    /// This consumes the handle, so it cannot be used afterwards:
     ///
-    /// * `Ok(())` — team was successfully destroyed
-    /// * `Err(UccStatus)` — final status from `ucc_team_destroy` when it did
-    ///   not reach `UCC_OK` (an error code, or `UCC_INPROGRESS` at the cap)
-    pub fn destroy(&mut self) -> Result<(), UccStatus> {
-        let handle = std::sync::Arc::get_mut(&mut self.inner)
-            .map(|inner| std::mem::replace(&mut inner.handle, std::ptr::null_mut()))
-            .filter(|h| !h.is_null());
-        let h = match handle {
-            Some(h) => h,
-            // Already destroyed (null handle) or other clones still alive:
-            // nothing to do here; clones' Drop will perform teardown.
-            None => return Ok(()),
-        };
-
-        let mut status = ucc_team_destroy_safe(h);
-        let mut iterations = 0;
-        while status == crate::bindings::ucc_status_t_UCC_INPROGRESS && iterations < 1000 {
-            // Make progress on the context so the destroy can complete.
-            self.inner._ctx.progress();
-            iterations += 1;
-            status = ucc_team_destroy_safe(h);
-        }
-        // UCC_OK -> Ok(()); any other final status (including a still-pending
-        // UCC_INPROGRESS at the iteration cap) -> Err.
-        check_status(status)
+    /// ```compile_fail,E0382
+    /// fn use_after_destroy(team: ucc::team::UccTeam) {
+    ///     let _ = team.destroy();
+    ///     let _ = team.size();
+    /// }
+    /// ```
+    pub fn destroy(self) -> Result<(), UccStatus> {
+        std::sync::Arc::into_inner(self.inner)
+            .ok_or(UccStatus::Known(UccError::ErrInvalidParam))?
+            .release()
     }
 
     /// Get the team's size.
@@ -946,29 +962,6 @@ fn allgather_counts(send_elems: u64, team_size: u32) -> Option<(u64, u64)> {
     Some((send_elems, send_elems.checked_mul(u64::from(team_size))?))
 }
 
-/// Drop is best-effort. For guaranteed teardown, call `destroy()` explicitly.
-impl Drop for UccTeam {
-    fn drop(&mut self) {
-        // Arc ensures ucc_team_destroy is called exactly once — when the last
-        // UccTeam clone is dropped.
-        let handle = std::sync::Arc::get_mut(&mut self.inner)
-            .map(|inner| std::mem::replace(&mut inner.handle, std::ptr::null_mut()))
-            .filter(|h| !h.is_null());
-        if let Some(h) = handle {
-            // Best-effort destroy: bounded loop re-driving ucc_team_destroy
-            // while it reports UCC_INPROGRESS, interleaving context progress.
-            // Errors are ignored in Drop; use `destroy()` for guaranteed teardown.
-            let mut status = ucc_team_destroy_safe(h);
-            let mut iterations = 0;
-            while status == crate::bindings::ucc_status_t_UCC_INPROGRESS && iterations < 1000 {
-                self.inner._ctx.progress();
-                iterations += 1;
-                status = ucc_team_destroy_safe(h);
-            }
-        }
-    }
-}
-
 /// Team attributes returned by UCC.
 #[must_use = "Team attributes contain useful runtime information"]
 pub struct UccTeamAttrs(crate::bindings::ucc_team_attr);
@@ -1436,21 +1429,33 @@ mod tests {
             assert_eq!(attr.size(), 1, "Raw attr size should be 1");
         }
 
-        /// Integration test: explicit destroy then drop (no double-free)
         #[test]
-        fn test_team_explicit_destroy_then_drop() {
-            let lib = UccLib::init().expect("ucc_init");
-            let ctx = UccContext::new(lib).expect("context create");
-            let mut team = UccTeam::new(ctx).expect("team create");
-            // Explicit destroy
-            let result = team.destroy();
-            // After destroy, handle should be null
-            assert!(
-                result.is_ok(),
-                "destroy should succeed or return a real error, not ErrBusy"
-            );
-            assert!(team.handle().is_null(), "Handle must be null after destroy");
-            // Let team go out of scope — Drop should be safe
+        fn destroy_needs_the_last_clone() {
+            let ctx = UccContext::new(UccLib::init().unwrap()).unwrap();
+            let team = UccTeam::new(ctx).unwrap();
+            let clone = team.clone();
+            let refused = Err(UccStatus::Known(UccError::ErrInvalidParam));
+            assert_eq!(clone.destroy(), refused);
+            assert_eq!(team.size(), Ok(1));
+            assert_eq!(team.destroy(), Ok(()));
+        }
+
+        #[test]
+        fn failed_destroy_keeps_the_context_alive() {
+            let lib = UccLib::init().unwrap();
+            let ctx = UccContext::new(lib.clone()).unwrap();
+            // UCC refuses to destroy a team whose state is not active, and
+            // reads nothing else. Zero is the first creation state.
+            let mut not_active = vec![0u64; 1024];
+            #[allow(clippy::arc_with_non_send_sync)]
+            let inner = std::sync::Arc::new(UccTeamInner {
+                handle: not_active.as_mut_ptr().cast(),
+                ctx,
+            });
+            let refused = Err(UccStatus::Known(UccError::ErrInvalidParam));
+            assert_eq!(UccTeam { inner }.destroy(), refused);
+            // The leaked context still holds the library.
+            assert_eq!(lib.finalize(), refused);
         }
 
         /// Integration test: team clone shares the same handle (RAII correctness)

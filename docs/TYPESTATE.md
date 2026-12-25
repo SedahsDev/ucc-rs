@@ -121,8 +121,8 @@ in which case option 2.
 Implemented in `src/typestate.rs` (wired from `lib.rs`).
 
 - `UccLibMulti`: `Arc<UccLibMultiInner>`, `Send + Sync + Clone`,
-  `finalize(&mut)` + Drop (`AtomicBool` finalized), `init_multi()`, `context()`.
-  Matches the proposal.
+  `finalize(self)` + Drop, `init_multi()`, `context()`. No `AtomicBool` is
+  needed, because only the last owner releases the handle.
 - `UccContextMulti` / `UccTeamMulti`: owned (not `Arc`), `Send` + `!Sync`, NOT
   `Clone` (single-owner; an `Arc`-clone would imply `Sync`, which we do not
   assert for context/team). The team is Option 1 (`Send`, `!Sync`, caller
@@ -142,8 +142,8 @@ Implemented in `src/typestate.rs` (wired from `lib.rs`).
   exists; in that case this gate returns Err (refusing to expose Send/Sync) —
   correct but could be a false negative that disables Multi. A
   MULTIPLE-capable UCC/CI job is needed to positively confirm the gate is not a
-  false negative; in such an env the Multi success-path tests run (here they
-  skip loudly and env-independent null-handle tests cover the guards).
+  false negative; the tests here cover ownership and release on one thread,
+  in whatever mode UCC grants.
 - `UccLibMulti::context()` **requires an explicitly SHARED context type** (mask
   set AND `type_ == UCC_CONTEXT_SHARED`), else `Err(ErrInvalidParam)`. The
   default/EXCLUSIVE context is forced by UCC to SINGLE + non-thread-safe progress
@@ -151,8 +151,8 @@ Implemented in `src/typestate.rs` (wired from `lib.rs`).
   is rejected; callers must use `UccContextParams::with_type(Shared)`.
 - `UccLibMulti` finalizes **exactly once** in `Drop for UccLibMultiInner` (Arc
   strong-count 0), not via `Arc::get_mut` on the wrapper — so concurrent drops
-  of clones can't skip finalize. `finalize()` is the unique-owner fast path and
-  returns `Err` if clones remain (finalization defers to the last drop).
+  of clones can't skip finalize. `finalize(self)` reports the status to the last
+  owner and returns `Err` if clones remain (finalization defers to the last drop).
 - `UccTeamMulti::destroy`/Drop destroy with a **bounded INPROGRESS retry loop**
   that progresses the context (UCC forbids `ucc_context_destroy` while a team is
   live). If it can't finish in time it **leaks both team+context** (never

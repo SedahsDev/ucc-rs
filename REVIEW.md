@@ -75,7 +75,7 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 1. **Comprehensive safety comments** — Every `unsafe` block has a detailed safety rationale
 2. **RAII for all resources** — `UccLib`, `UccContext`, `UccContextConfig`, `UccTeam`, `UccCollective`, `UccCollectiveRequest`, `UccMemHandle` all have `Drop` implementations
 3. **Null handle checks in Drop** — All `Drop` implementations check for null before calling destroy/finalize
-4. **Handle nulling after destroy** — Handles are set to null after destroy to prevent double-free
+4. **Handle nulling after destroy** — Handles are set to null after destroy to prevent double-free, and explicit `destroy`/`finalize` methods take `self`, so a released handle cannot be used
 5. **`#[must_use]` on handles** — Prevents accidental handle drops
 
 ### Concerns
