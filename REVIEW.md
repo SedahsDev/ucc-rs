@@ -33,7 +33,7 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 
 ### Strengths
 
-1. **Consistent patterns across modules** — Every resource follows the same RAII + Arc-clone pattern. This consistency makes the API predictable and easy to learn.
+1. **Consistent patterns across modules** — The `lib`/`context`/`team` handles follow the same RAII + Arc-clone pattern (the execution engine is still Rc). This consistency makes the API predictable and easy to learn.
 2. **Comprehensive status system** — `status.rs` is the best-implemented module: exhaustive `UccError` enum, `UccStatus` supertype with `Unknown` variant, `check_status` helper, `From` impls, `Display`, `Error` trait, and 20+ unit tests. This is a model for error handling in FFI bindings.
 3. **Rich test coverage** — `context.rs` has 12+ integration tests covering create, drop, clone, config read/modify, attribute queries, and progress. `status.rs` has 20+ unit tests. `memory.rs` has 4 integration tests.
 4. **Builder pattern for collectives** — `CollectiveBuilder` provides ergonomic, chainable API for constructing collective operations.
@@ -114,7 +114,7 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 
 ### Concerns
 
-1. **`Rc` clone overhead** — Every team clone incurs reference counting. For high-frequency collective posting, consider documenting that teams should be cloned once and reused.
+1. **`Arc` clone overhead** — Every team clone incurs atomic reference counting. For high-frequency collective posting, consider documenting that teams should be cloned once and reused.
 2. **No collective batching** — UCC supports posting multiple collectives before testing. Consider adding batch APIs for reduced per-collective overhead.
 
 ---
