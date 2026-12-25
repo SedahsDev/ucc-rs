@@ -1059,6 +1059,17 @@ pub struct UccTeamParams {
     create_timeout: std::time::Duration,
 }
 
+impl UccTeamParams {
+    /// Raw params (crate-internal; used by the #72 Multi typestate).
+    pub(crate) fn raw(&self) -> &ucc_team_params {
+        &self.params
+    }
+    /// Creation timeout (crate-internal; used by the #72 Multi typestate).
+    pub(crate) fn create_timeout(&self) -> std::time::Duration {
+        self.create_timeout
+    }
+}
+
 impl Default for UccTeamParams {
     fn default() -> Self {
         // Safety: ucc_team_params is a POD struct with no pointers or discriminants

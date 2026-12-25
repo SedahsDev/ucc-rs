@@ -1,6 +1,6 @@
 # Multi-mode typestate for `UccLib` / `UccContext` / `UccTeam` (design for #72)
 
-Status: proposal — needs a design ack before code (API-surface change).
+Status: IMPLEMENTED (branch `docs/issue-72-typestate-design`) — see `src/typestate.rs`. Design ack: Option B + team Option 1. See Implementation notes for deviations.
 Follow-up to #70 (`Rc -> Arc`, merged). Handles are currently `!Send + !Sync`
 (raw `ucc_*_h` pointer fields; `finalized: Cell<bool>`).
 
@@ -115,6 +115,31 @@ in which case option 2.
   fully drop the manual `Sync` on the team field; option 2 → team `Sync`
   with an internal post lock, #189 drops the manual impl but the lock moves
   into the team). #189 and this issue must be planned together.
+
+## Implementation notes (deviations from the proposal)
+
+Implemented in `src/typestate.rs` (wired from `lib.rs`).
+
+- `UccLibMulti`: `Arc<UccLibMultiInner>`, `Send + Sync + Clone`,
+  `finalize(&mut)` + Drop (`AtomicBool` finalized), `init_multi()`, `context()`.
+  Matches the proposal.
+- `UccContextMulti` / `UccTeamMulti`: owned (not `Arc`), `Send` + `!Sync`, NOT
+  `Clone` (single-owner; an `Arc`-clone would imply `Sync`, which we do not
+  assert for context/team). The team is Option 1 (`Send`, `!Sync`, caller
+  serializes posts). The context is `Send` + `!Sync`, NOT asserted `Sync` —
+  deliberately conservative (UCC doesn't clearly document concurrent context
+  ops; and via `Arc`, `Send` would force `Sync`, so we avoid `Arc` here to keep
+  `!Sync`). Deviation from the proposal's "context Sync TBD / send first":
+  we ship `Send` only, non-Clone, rather than assert unverified `Sync`.
+- `init_multi_lib()` creates the lib with `UCC_THREAD_MULTIPLE` params and
+  TRUSTS `ucc_init_version` honoring them (same mechanism as the Single API's
+  `with_thread_mode(Multi)`). It does NOT gate on a read-back via
+  `ucc_lib_get_attr(THREAD_MODE)`, because that read is unreliable in this UCC
+  build (returns Single even for Multi-requested libs; masks >=4 return
+  ErrNotSupported) and would false-negative. Known limitation: a reliable
+  read-back / assertion that the created lib is truly Multi is a follow-up
+  (needs a working get_attr path or a UCC-side fix). If a UCC build ignored
+  thread_mode entirely, the Single API's Multi path would be affected too.
 
 ## Out of scope / open
 - FUNNELED: currently mapped to Single; if FUNNELED should be its own mode

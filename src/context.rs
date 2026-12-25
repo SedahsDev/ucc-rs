@@ -357,6 +357,13 @@ impl std::ops::BitOr for UccContextAttrField {
 #[must_use = "Context params should be used to create a context"]
 pub struct UccContextParams(ucc_context_params);
 
+impl UccContextParams {
+    /// Raw params (crate-internal; used by the #72 Multi typestate).
+    pub(crate) fn raw(&self) -> &ucc_context_params {
+        &self.0
+    }
+}
+
 impl Default for UccContextParams {
     fn default() -> Self {
         // Safety: ucc_context_params is a POD struct with no pointers or discriminants
