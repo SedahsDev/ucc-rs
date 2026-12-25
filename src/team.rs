@@ -215,7 +215,7 @@ impl UccTeam {
     /// For a root team, the context array contains a single context handle.
     #[must_use = "Result should be checked"]
     #[allow(clippy::arc_with_non_send_sync)]
-    // `Arc` because the Multi types use this handle from several threads.
+    // `Arc` because the Multi types move this handle between threads.
     pub fn with_params(ctx: UccContext, team_params: UccTeamParams) -> Result<Self, UccStatus> {
         let mut team: ucc_team_h = std::ptr::null_mut();
         let ctx_handle = ctx.handle();

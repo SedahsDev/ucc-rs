@@ -125,7 +125,7 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 
 ### Concerns
 
-1. **No tests of triggered collectives** — The tests in `event_engine.rs` cover parameters, conversions and trait bounds only
+1. **No tests of triggered collectives** — The tests in `event_engine.rs` do not run any
 
 ---
 

@@ -197,7 +197,7 @@ impl UccContext {
     /// Create a new context with custom parameters.
     #[must_use = "Result should be checked"]
     #[allow(clippy::arc_with_non_send_sync)]
-    // `Arc` because the Multi types use this handle from several threads.
+    // `Arc` because the Multi types move this handle between threads.
     pub fn with_params(lib: UccLib, ctx_params: UccContextParams) -> Result<Self, UccStatus> {
         // Must create a context config before creating the context.
         // ucc_context_create dereferences the config pointer internally,

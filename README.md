@@ -70,7 +70,8 @@ fn main() {
     let lib = UccLib::init().unwrap();
     let ctx = UccContext::new(lib).unwrap();
     let team = UccTeam::new(ctx.clone()).unwrap();
-    // Teams of several processes need `UccTeamParams::with_oob`.
+    // With a context like this one, a team of several processes also needs
+    // `UccTeamParams::with_oob`.
     let _ = team;
 }
 ```

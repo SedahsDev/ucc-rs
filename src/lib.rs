@@ -51,7 +51,7 @@ mod bindings {
 // Re-export status types at crate root for ergonomic access
 pub use status::{check_status, UccError, UccStatus};
 
-// Handles that can move between threads.
+// For programs that call UCC from several threads.
 pub use typestate::{UccCollectiveMulti, UccContextMulti, UccLibMulti, UccTeamMulti};
 
 /// UCC version the committed `src/bindings.rs` was generated from (#33).

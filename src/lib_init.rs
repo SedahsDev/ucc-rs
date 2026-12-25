@@ -221,7 +221,7 @@ impl UccLib {
     /// Initialize the UCC library with custom parameters.
     #[must_use = "Result should be checked"]
     #[allow(clippy::arc_with_non_send_sync)]
-    // `Arc` because the Multi types use this handle from several threads.
+    // `Arc` because `UccLibMulti` shares this handle between threads.
     pub fn with_params(lib_params: UccLibParams) -> Result<Self, UccStatus> {
         // Must create a config handle before initializing the library.
         // ucc_init_version dereferences the config pointer internally,

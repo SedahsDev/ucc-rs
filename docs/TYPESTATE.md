@@ -47,8 +47,8 @@ a library that reports it is treated as single-threaded.
   clone of it could stay behind on another thread.
 - **Why `UccTeamMulti` is not `Sync`.** UCC updates a team's sequence number
   without a lock when a collective is initialized. A lock inside the team would
-  allow `Sync`, but would hide that every rank must start its collectives in the
-  same order.
+  allow `Sync`, but threads could then start collectives in a different order on
+  each rank. UCC matches collectives without a tag by that order.
 - **Why `UccContextMulti` is not `Sync`.** UCC does not document concurrent use
   of a context.
 
