@@ -85,10 +85,7 @@ fn main() {
 Safe helper methods prevent direct access to raw FFI status fields.
 
 ```rust
-use ucc::collective::{CollectiveBuilder, UccCollectiveType};
-use ucc::datatype::DataType;
-use ucc::lib_init::UccLib;
-use ucc::reduction::UccReductionOp;
+use ucc::collective::{CollectiveBuilder, DataType, UccCollectiveType, UccReductionOp};
 use ucc::team::UccTeam;
 
 fn example(team: &UccTeam) -> Result<(), Box<dyn std::error::Error>> {
@@ -100,29 +97,17 @@ fn example(team: &UccTeam) -> Result<(), Box<dyn std::error::Error>> {
         .with_reduction_op(UccReductionOp::Sum)
         .init_and_post(team)?;
 
-    // Poll for completion using safe helpers
-    loop {
-        if coll.is_complete() {
-            break;
-        }
-        if coll.is_in_progress() {
-            // Drive UCC's state machine — without progress() a posted
-            // collective never completes. Then continue polling.
-            team.progress();
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            continue;
-        }
-        // Check for errors
-        if let Err(e) = coll.check() {
-            return Err(e.into());
-        }
+    // Drive UCC until the collective completes. `test()` returns an error if
+    // the collective failed.
+    while !coll.test()? {
+        team.progress();
     }
 
     Ok(())
 }
 ```
 
-Note: The `request()` handle is `pub(crate)` to avoid exposing bindgen types in the public API. Use `is_complete()`, `is_in_progress()`, and `check()` instead of reading `request().status` directly.
+Note: The `request()` handle is `pub(crate)` to avoid exposing bindgen types in the public API. Use `test()` to poll. `is_complete()` is also true for a failed collective, so call `check()` after it.
 
 ## License
 

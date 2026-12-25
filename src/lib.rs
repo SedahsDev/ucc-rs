@@ -73,6 +73,9 @@ pub mod team;
 pub mod typestate;
 
 #[cfg(test)]
+mod multi_rank_tests;
+
+#[cfg(test)]
 mod bindings_version_tests {
     use super::{bindings::UCC_VERSION_STRING, BINDINGS_UCC_VERSION};
 

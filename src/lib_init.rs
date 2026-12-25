@@ -551,6 +551,19 @@ mod tests {
     }
 
     #[test]
+    fn lib_params_type_filters_set_value_and_mask() {
+        let mut params = UccLibParams::default();
+        params.0.mask = 0;
+        params.with_coll_types(0xFF);
+        params.with_reduction_types(0xAB);
+        assert_eq!(params.0.coll_types, 0xFF);
+        assert_eq!(params.0.reduction_types, 0xAB);
+        let expected = crate::bindings::ucc_lib_params_field_UCC_LIB_PARAM_FIELD_COLL_TYPES
+            | crate::bindings::ucc_lib_params_field_UCC_LIB_PARAM_FIELD_REDUCTION_TYPES;
+        assert_eq!(params.0.mask, expected as u64);
+    }
+
+    #[test]
     fn test_ucc_lib_params_trait_bounds() {
         // UccLibParams wraps a POD struct, so it's Send
         assert_impl_all!(UccLibParams: Send);
