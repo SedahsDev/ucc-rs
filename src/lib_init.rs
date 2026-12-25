@@ -166,9 +166,14 @@ impl Drop for UccLibConfig {
     }
 }
 
-/// Internal shared state for UccLib — Rc-backed so clones share the
+/// Internal shared state for UccLib — Arc-backed so clones share the
 /// same C handle and `ucc_finalize` is called exactly once.
-/// Note: UCC handles are thread-local by design, so `Rc` (not `Arc`) is correct.
+/// UCC thread mode is library-wide (SINGLE/FUNNELED/MULTIPLE), not per-handle:
+/// under MULTIPLE any thread may invoke UCC operations. A blanket `Send + Sync`
+/// is deliberately NOT added — `Arc<T>` is `Send` only when `T: Send + Sync`, and
+/// `Sync` on `UccTeam` would assert concurrent `&UccTeam` use is safe, which UCC
+/// forbids (no concurrent collectives on one team). Shareability is deferred
+/// behind a typestate (issue #70).
 struct UccLibInner {
     handle: ucc_lib_h,
     finalized: std::cell::Cell<bool>,
@@ -178,17 +183,17 @@ struct UccLibInner {
 ///
 /// Represents an initialized UCC library instance. Automatically calls
 /// `ucc_finalize` on drop, releasing all associated resources.
-/// Cloneable — each clone shares the same underlying C handle via `Rc`,
+/// Cloneable — each clone shares the same underlying C handle via `Arc`,
 /// so `ucc_finalize` is called exactly once when the last clone is dropped.
 #[must_use = "Library handles should be kept alive or explicitly dropped"]
 pub struct UccLib {
-    inner: std::rc::Rc<UccLibInner>,
+    inner: std::sync::Arc<UccLibInner>,
 }
 
 impl Clone for UccLib {
     fn clone(&self) -> Self {
         Self {
-            inner: std::rc::Rc::clone(&self.inner),
+            inner: std::sync::Arc::clone(&self.inner),
         }
     }
 }
@@ -202,6 +207,9 @@ impl UccLib {
 
     /// Initialize the UCC library with custom parameters.
     #[must_use = "Result should be checked"]
+    #[allow(clippy::arc_with_non_send_sync)]
+    // Arc is only the refcount here; the handles stay !Send/!Sync (raw C
+    // pointers) and Send/Sync is gated on issue #70 (typestate follow-up).
     pub fn with_params(lib_params: UccLibParams) -> Result<Self, UccStatus> {
         // Must create a config handle before initializing the library.
         // ucc_init_version dereferences the config pointer internally,
@@ -225,7 +233,7 @@ impl UccLib {
         check_status(status)?;
         // config is dropped here, releasing the config handle
         Ok(Self {
-            inner: std::rc::Rc::new(UccLibInner {
+            inner: std::sync::Arc::new(UccLibInner {
                 handle: lib,
                 finalized: std::cell::Cell::new(false),
             }),
@@ -244,8 +252,8 @@ impl UccLib {
     /// has already been finalized, it returns an error.
     #[must_use = "Result should be checked"]
     pub fn finalize(&mut self) -> Result<(), UccStatus> {
-        // Rc::get_mut returns None if any other clones exist.
-        let inner = std::rc::Rc::get_mut(&mut self.inner)
+        // Arc::get_mut returns None if any other clones exist.
+        let inner = std::sync::Arc::get_mut(&mut self.inner)
             .ok_or(UccStatus::Known(crate::UccError::ErrInvalidParam))?;
         if inner.finalized.get() {
             return Err(UccStatus::Known(crate::UccError::ErrInvalidParam));
@@ -297,10 +305,10 @@ impl UccLib {
 impl Drop for UccLib {
     fn drop(&mut self) {
         // ucc_finalize is single-shot; no INPROGRESS loop required.
-        // Rc ensures ucc_finalize is called exactly once — when the last
+        // Arc ensures ucc_finalize is called exactly once — when the last
         // UccLib clone is dropped. We also null the handle to guard against
-        // any edge case, though Rc::drop handles this correctly.
-        if let Some(inner) = std::rc::Rc::get_mut(&mut self.inner) {
+        // any edge case, though Arc::drop handles this correctly.
+        if let Some(inner) = std::sync::Arc::get_mut(&mut self.inner) {
             if inner.finalized.get() {
                 return;
             }
@@ -543,8 +551,9 @@ mod tests {
 
     #[test]
     fn test_ucc_lib_clone_trait() {
-        // UccLib is Clone but NOT Send — raw FFI handle (*mut ucc_lib_info)
-        // doesn't implement Send. UCC handles are thread-local by design.
+        // UccLib is Clone but currently !Send/!Sync — raw FFI handle (*mut ucc_lib_info).
+        // UCC thread mode is library-wide (not a per-handle "thread-local" rule);
+        // Send/Sync deferred behind a typestate (issue #70).
         assert_impl_all!(UccLib: Clone);
     }
 

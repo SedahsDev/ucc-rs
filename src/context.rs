@@ -139,9 +139,14 @@ impl Drop for UccContextConfig {
     }
 }
 
-/// Internal shared state for UccContext — Rc-backed so clones share the
+/// Internal shared state for UccContext — Arc-backed so clones share the
 /// same C handle and `ucc_context_destroy` is called exactly once.
-/// Note: UCC handles are thread-local by design, so `Rc` (not `Arc`) is correct.
+/// UCC thread mode is library-wide (SINGLE/FUNNELED/MULTIPLE), not per-handle:
+/// under MULTIPLE any thread may invoke UCC operations. A blanket `Send + Sync`
+/// is deliberately NOT added — `Arc<T>` is `Send` only when `T: Send + Sync`, and
+/// `Sync` on `UccTeam` would assert concurrent `&UccTeam` use is safe, which UCC
+/// forbids (no concurrent collectives on one team). Shareability is deferred
+/// behind a typestate (issue #70).
 struct UccContextInner {
     handle: ucc_context_h,
     _lib: UccLib,
@@ -152,17 +157,17 @@ struct UccContextInner {
 /// Represents a UCC communication context — the primary resource for
 /// creating teams and running collective operations. Holds a reference
 /// to the [`UccLib`] that created it, keeping the library alive.
-/// Cloneable — each clone shares the same underlying C handle via `Rc`,
+/// Cloneable — each clone shares the same underlying C handle via `Arc`,
 /// so `ucc_context_destroy` is called exactly once when the last clone is dropped.
 #[must_use = "Context handles should be kept alive or explicitly dropped"]
 pub struct UccContext {
-    inner: std::rc::Rc<UccContextInner>,
+    inner: std::sync::Arc<UccContextInner>,
 }
 
 impl Clone for UccContext {
     fn clone(&self) -> Self {
         Self {
-            inner: std::rc::Rc::clone(&self.inner),
+            inner: std::sync::Arc::clone(&self.inner),
         }
     }
 }
@@ -176,6 +181,9 @@ impl UccContext {
 
     /// Create a new context with custom parameters.
     #[must_use = "Result should be checked"]
+    #[allow(clippy::arc_with_non_send_sync)]
+    // Arc is only the refcount here; the handles stay !Send/!Sync (raw C
+    // pointers) and Send/Sync is gated on issue #70 (typestate follow-up).
     pub fn with_params(lib: UccLib, ctx_params: UccContextParams) -> Result<Self, UccStatus> {
         // Must create a context config before creating the context.
         // ucc_context_create dereferences the config pointer internally,
@@ -194,7 +202,7 @@ impl UccContext {
         }
         // config is dropped here, releasing the context config handle
         Ok(Self {
-            inner: std::rc::Rc::new(UccContextInner {
+            inner: std::sync::Arc::new(UccContextInner {
                 handle: context,
                 _lib: lib,
             }),
@@ -257,9 +265,9 @@ impl UccContext {
 /// ucc_context_destroy is single-shot; no INPROGRESS loop required.
 impl Drop for UccContext {
     fn drop(&mut self) {
-        // Rc ensures ucc_context_destroy is called exactly once — when the last
+        // Arc ensures ucc_context_destroy is called exactly once — when the last
         // UccContext clone is dropped.
-        let handle = std::rc::Rc::get_mut(&mut self.inner)
+        let handle = std::sync::Arc::get_mut(&mut self.inner)
             .map(|inner| std::mem::replace(&mut inner.handle, std::ptr::null_mut()))
             .filter(|h| !h.is_null());
         if let Some(h) = handle {
@@ -509,7 +517,8 @@ mod tests {
 
     #[test]
     fn test_ucc_context_trait_bounds() {
-        // UccContext is Clone but NOT Send — raw FFI handles don't impl Send
+        // UccContext is Clone but currently !Send/!Sync — raw FFI handles;
+        // Send/Sync deferred behind a typestate (issue #70).
         assert_impl_all!(UccContext: Clone);
     }
 

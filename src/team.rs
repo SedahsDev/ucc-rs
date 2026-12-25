@@ -134,9 +134,14 @@ impl Default for UccMemMapParams {
     }
 }
 
-/// Internal shared state for UccTeam — Rc-backed so clones share the
+/// Internal shared state for UccTeam — Arc-backed so clones share the
 /// same C handle and `ucc_team_destroy` is called exactly once.
-/// Note: UCC handles are thread-local by design, so `Rc` (not `Arc`) is correct.
+/// UCC thread mode is library-wide (SINGLE/FUNNELED/MULTIPLE), not per-handle:
+/// under MULTIPLE any thread may invoke UCC operations. A blanket `Send + Sync`
+/// is deliberately NOT added — `Arc<T>` is `Send` only when `T: Send + Sync`, and
+/// `Sync` on `UccTeam` would assert concurrent `&UccTeam` use is safe, which UCC
+/// forbids (no concurrent collectives on one team). Shareability is deferred
+/// behind a typestate (issue #70).
 struct UccTeamInner {
     handle: ucc_team_h,
     _ctx: UccContext,
@@ -146,17 +151,17 @@ struct UccTeamInner {
 ///
 /// Teams define groups of processes that participate in collective operations.
 /// Holds a reference to the [`UccContext`] that created it. Cloneable — each
-/// clone shares the same underlying C handle via `Rc`,
+/// clone shares the same underlying C handle via `Arc`,
 /// so `ucc_team_destroy` is called exactly once when the last clone is dropped.
 #[must_use = "Team handles should be kept alive or explicitly dropped"]
 pub struct UccTeam {
-    inner: std::rc::Rc<UccTeamInner>,
+    inner: std::sync::Arc<UccTeamInner>,
 }
 
 impl Clone for UccTeam {
     fn clone(&self) -> Self {
         Self {
-            inner: std::rc::Rc::clone(&self.inner),
+            inner: std::sync::Arc::clone(&self.inner),
         }
     }
 }
@@ -179,6 +184,9 @@ impl UccTeam {
     ///
     /// For a root team, the context array contains a single context handle.
     #[must_use = "Result should be checked"]
+    #[allow(clippy::arc_with_non_send_sync)]
+    // Arc is only the refcount here; the handles stay !Send/!Sync (raw C
+    // pointers) and Send/Sync is gated on issue #70 (typestate follow-up).
     pub fn with_params(ctx: UccContext, team_params: UccTeamParams) -> Result<Self, UccStatus> {
         let mut team: ucc_team_h = std::ptr::null_mut();
         let ctx_handle = ctx.handle();
@@ -224,7 +232,7 @@ impl UccTeam {
         }
 
         Ok(Self {
-            inner: std::rc::Rc::new(UccTeamInner {
+            inner: std::sync::Arc::new(UccTeamInner {
                 handle: team,
                 _ctx: ctx,
             }),
@@ -303,7 +311,7 @@ impl UccTeam {
     /// * `Err(UccStatus)` — final status from `ucc_team_destroy` when it did
     ///   not reach `UCC_OK` (an error code, or `UCC_INPROGRESS` at the cap)
     pub fn destroy(&mut self) -> Result<(), UccStatus> {
-        let handle = std::rc::Rc::get_mut(&mut self.inner)
+        let handle = std::sync::Arc::get_mut(&mut self.inner)
             .map(|inner| std::mem::replace(&mut inner.handle, std::ptr::null_mut()))
             .filter(|h| !h.is_null());
         let h = match handle {
@@ -969,9 +977,9 @@ fn allgather_counts(send_elems: u64, team_size: u32) -> Option<(u64, u64)> {
 /// Drop is best-effort. For guaranteed teardown, call `destroy()` explicitly.
 impl Drop for UccTeam {
     fn drop(&mut self) {
-        // Rc ensures ucc_team_destroy is called exactly once — when the last
+        // Arc ensures ucc_team_destroy is called exactly once — when the last
         // UccTeam clone is dropped.
-        let handle = std::rc::Rc::get_mut(&mut self.inner)
+        let handle = std::sync::Arc::get_mut(&mut self.inner)
             .map(|inner| std::mem::replace(&mut inner.handle, std::ptr::null_mut()))
             .filter(|h| !h.is_null());
         if let Some(h) = handle {
@@ -1220,7 +1228,9 @@ mod tests {
 
     #[test]
     fn test_ucc_team_trait_bounds() {
-        // UccTeam is Clone but NOT Send — raw FFI handles don't impl Send
+        // UccTeam is Clone but currently !Send/!Sync — raw FFI handles; Send/Sync
+        // deferred behind a typestate (issue #70). UCC forbids concurrent
+        // collectives on one team, so blanket Sync would be unsound.
         assert_impl_all!(UccTeam: Clone);
     }
 
