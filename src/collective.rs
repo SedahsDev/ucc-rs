@@ -430,7 +430,8 @@ impl<'a> Drop for UccCollectiveRequest<'a> {
 /// | Alltoall | elements for all ranks, a multiple of `n` | same as source |
 /// | Barrier, FanIn, FanOut | ignored | ignored |
 ///
-/// Rooted collectives check the counts against each other only on the root.
+/// Reduce, Gather and Scatter check the counts against each other only on the
+/// root.
 /// In-place Allgather, Gather and ReduceScatter take their total from the
 /// destination count, and in-place Scatter from the source count.
 ///
