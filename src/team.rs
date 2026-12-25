@@ -161,6 +161,7 @@ impl UccTeamInner {
         let mut iterations = 0;
         while status == crate::bindings::ucc_status_t_UCC_INPROGRESS && iterations < 1000 {
             self.ctx.progress();
+            std::thread::sleep(std::time::Duration::from_micros(100));
             iterations += 1;
             status = ucc_team_destroy_safe(handle);
         }
@@ -646,17 +647,6 @@ impl UccTeamAttrs {
 pub struct UccTeamParams {
     params: ucc_team_params,
     create_timeout: std::time::Duration,
-}
-
-impl UccTeamParams {
-    /// Raw params (crate-internal; used by the #72 Multi typestate).
-    pub(crate) fn raw(&self) -> &ucc_team_params {
-        &self.params
-    }
-    /// Creation timeout (crate-internal; used by the #72 Multi typestate).
-    pub(crate) fn create_timeout(&self) -> std::time::Duration {
-        self.create_timeout
-    }
 }
 
 impl Default for UccTeamParams {

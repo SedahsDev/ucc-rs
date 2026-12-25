@@ -52,7 +52,7 @@ mod bindings {
 pub use status::{check_status, UccError, UccStatus};
 
 // Multi-mode Send/Sync typestate handles (issue #72).
-pub use typestate::{UccContextMulti, UccLibMulti, UccTeamMulti};
+pub use typestate::{UccCollectiveMulti, UccContextMulti, UccLibMulti, UccTeamMulti};
 
 /// UCC version the committed `src/bindings.rs` was generated from (#33).
 ///

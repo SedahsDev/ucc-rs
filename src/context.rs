@@ -152,6 +152,25 @@ struct UccContextInner {
     _lib: UccLib,
 }
 
+impl UccContextInner {
+    /// Destroy the context unless that already happened.
+    fn release(&mut self) -> Result<(), UccStatus> {
+        let handle = std::mem::replace(&mut self.handle, std::ptr::null_mut());
+        if handle.is_null() {
+            return Ok(());
+        }
+        // SAFETY: the handle came from ucc_context_create and is released once.
+        // A team holds its context, so no team uses it any more.
+        check_status(unsafe { ucc_context_destroy(handle) })
+    }
+}
+
+impl Drop for UccContextInner {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
 /// UCC context handle with RAII cleanup.
 ///
 /// Represents a UCC communication context — the primary resource for
@@ -260,22 +279,16 @@ impl UccContext {
             ucc_context_progress(self.inner.handle);
         }
     }
-}
 
-/// ucc_context_destroy is single-shot; no INPROGRESS loop required.
-impl Drop for UccContext {
-    fn drop(&mut self) {
-        // Arc ensures ucc_context_destroy is called exactly once — when the last
-        // UccContext clone is dropped.
-        let handle = std::sync::Arc::get_mut(&mut self.inner)
-            .map(|inner| std::mem::replace(&mut inner.handle, std::ptr::null_mut()))
-            .filter(|h| !h.is_null());
-        if let Some(h) = handle {
-            unsafe {
-                // Safety: handle was validated non-null and is a valid context handle.
-                ucc_context_destroy(h);
-            }
-        }
+    /// Destroy the context and report UCC's status.
+    ///
+    /// Dropping the last clone also destroys the context, but ignores the
+    /// status. If other clones exist, this returns `ErrInvalidParam` and the
+    /// last clone destroys the context when it drops. Every team holds a clone.
+    pub fn destroy(self) -> Result<(), UccStatus> {
+        std::sync::Arc::into_inner(self.inner)
+            .ok_or(UccStatus::Known(UccError::ErrInvalidParam))?
+            .release()
     }
 }
 
@@ -358,9 +371,9 @@ impl std::ops::BitOr for UccContextAttrField {
 pub struct UccContextParams(ucc_context_params);
 
 impl UccContextParams {
-    /// Raw params (crate-internal; used by the #72 Multi typestate).
-    pub(crate) fn raw(&self) -> &ucc_context_params {
-        &self.0
+    pub(crate) fn is_shared(&self) -> bool {
+        let field = crate::bindings::ucc_context_params_field_UCC_CONTEXT_PARAM_FIELD_TYPE as u64;
+        self.0.mask & field != 0 && self.0.type_ == UccContextType::Shared.as_raw()
     }
 }
 

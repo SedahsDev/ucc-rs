@@ -6,19 +6,23 @@
 use crate::collective::{
     Buffers, CollectiveBuilder, DataType, UccCollective, UccCollectiveType, UccReductionOp,
 };
-use crate::context::UccContext;
+use crate::context::{UccContext, UccContextParams, UccContextType};
 use crate::lib_init::UccLib;
 use crate::status::{UccError, UccStatus};
 use crate::team::{UccOobColl, UccTeam, UccTeamParams};
+use crate::typestate::{UccLibMulti, UccTeamMulti};
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 const RANK: &str = "UCC_RS_TEST_RANK";
 const SIZE: &str = "UCC_RS_TEST_SIZE";
 const DIR: &str = "UCC_RS_TEST_DIR";
+/// Set to `1` to fail, not skip, where UCC grants no multi-threaded mode.
+const REQUIRE_MT: &str = "UCC_RS_TEST_REQUIRE_MT";
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 #[test]
@@ -29,18 +33,40 @@ fn collectives_move_the_right_data_on_1_2_and_3_ranks() {
         return run_rank(rank.parse().unwrap(), size, dir);
     }
     for size in 1..=3 {
-        launch(size);
+        launch(size, "collectives_move_the_right_data_on_1_2_and_3_ranks");
     }
 }
 
-fn launch(size: usize) {
-    let dir = std::env::temp_dir().join(format!("ucc-rs-{}-{size}", std::process::id()));
+#[test]
+fn multi_teams_work_from_several_threads_on_1_2_and_3_ranks() {
+    if let Ok(rank) = std::env::var(RANK) {
+        let size = std::env::var(SIZE).unwrap().parse().unwrap();
+        let dir = PathBuf::from(std::env::var(DIR).unwrap());
+        return run_threaded_rank(rank.parse().unwrap(), size, dir);
+    }
+    if let Err(status) = UccLibMulti::init_multi() {
+        let required = std::env::var(REQUIRE_MT).as_deref() == Ok("1");
+        assert!(!required, "UCC grants no multi-threaded mode: {status:?}");
+        eprintln!("skipped: UCC grants no multi-threaded mode; is its UCX built --enable-mt?");
+        return;
+    }
+    for size in 1..=3 {
+        launch(
+            size,
+            "multi_teams_work_from_several_threads_on_1_2_and_3_ranks",
+        );
+    }
+}
+
+fn launch(size: usize, test: &str) {
+    let name = format!("ucc-rs-{}-{test}-{size}", std::process::id());
+    let dir = std::env::temp_dir().join(name);
     std::fs::create_dir_all(&dir).unwrap();
     let mut ranks: Vec<_> = (0..size)
         .map(|rank| {
             Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "--nocapture"])
-                .arg("multi_rank_tests::collectives_move_the_right_data_on_1_2_and_3_ranks")
+                .arg(format!("multi_rank_tests::{test}"))
                 .env(RANK, rank.to_string())
                 .env(SIZE, size.to_string())
                 .env(DIR, &dir)
@@ -431,4 +457,90 @@ fn builder_collectives(ctx: &UccContext, team: &UccTeam, me: i32, n: i32) {
         .with_count(2)
         .init(team);
     assert!(refused(short));
+}
+
+fn run_threaded_rank(rank: usize, size: usize, dir: PathBuf) {
+    const ROUNDS: i32 = 200;
+    let lib = UccLibMulti::init_multi().unwrap();
+    let oob = Oob {
+        dir,
+        rank,
+        size,
+        round: Cell::new(0),
+    };
+    let new_team = || {
+        let mut shared = UccContextParams::default();
+        shared.with_type(UccContextType::Shared);
+        let mut params = UccTeamParams::default();
+        params.with_team_size(size as u64).with_ep(rank as u64);
+        if size > 1 {
+            params.with_oob(oob.descriptor());
+        }
+        lib.context(shared).unwrap().team(params).unwrap()
+    };
+    let (me, n) = (rank as i32, size as i32);
+    let rank_sum = n * (n - 1) / 2;
+    let sum = |team: &UccTeamMulti, round: i32| {
+        let builder = CollectiveBuilder::new(UccCollectiveType::Allreduce)
+            .with_dtype(DataType::Int32)
+            .with_reduction_op(UccReductionOp::Sum)
+            .with_inplace(bytes(&[me + round; 256]))
+            .with_count(256);
+        let collective = team.init_and_post(builder).unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        while !collective.test().unwrap() {
+            assert!(Instant::now() < deadline, "collective did not complete");
+            team.progress();
+        }
+        let result = collective.finalize().unwrap().dst;
+        assert_eq!(ints(&result), [rank_sum + n * round; 256]);
+    };
+
+    // Threads use different teams of one library at the same time.
+    let start = Barrier::new(3);
+    let teams: Vec<_> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..3)
+            .map(|thread| {
+                let team = new_team();
+                let (sum, start) = (&sum, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for round in 0..ROUNDS {
+                        sum(&team, 1000 * thread + round);
+                    }
+                    team
+                })
+            })
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+
+    // The teams moved back here and still work.
+    for team in teams {
+        sum(&team, 7);
+        assert_eq!(team.destroy(), Ok(()));
+    }
+
+    // Threads take turns on one team, in the same order on every rank.
+    let shared = Mutex::new((new_team(), 0));
+    std::thread::scope(|scope| {
+        for thread in 0..3 {
+            let (sum, shared) = (&sum, &shared);
+            scope.spawn(move || loop {
+                let mut turn = shared.lock().unwrap();
+                if turn.1 >= ROUNDS {
+                    break;
+                }
+                if turn.1 % 3 == thread {
+                    sum(&turn.0, turn.1);
+                    turn.1 += 1;
+                }
+                drop(turn);
+                std::thread::yield_now();
+            });
+        }
+    });
+    let (team, _) = shared.into_inner().unwrap();
+    assert_eq!(team.destroy(), Ok(()));
+    assert_eq!(lib.finalize(), Ok(()));
 }
