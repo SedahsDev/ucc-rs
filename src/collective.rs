@@ -30,7 +30,7 @@ use crate::bindings::{
     ucc_reduction_op_t_UCC_OP_LAND, ucc_reduction_op_t_UCC_OP_LOR, ucc_reduction_op_t_UCC_OP_LXOR,
     ucc_reduction_op_t_UCC_OP_MAX, ucc_reduction_op_t_UCC_OP_MIN, ucc_reduction_op_t_UCC_OP_PROD,
     ucc_reduction_op_t_UCC_OP_SUM, ucc_status_t, ucc_status_t_UCC_INPROGRESS, ucc_status_t_UCC_OK,
-    ucc_status_t_UCC_OPERATION_INITIALIZED, ucc_team_h,
+    ucc_status_t_UCC_OPERATION_INITIALIZED,
 };
 use crate::status::{check_status, UccError, UccStatus};
 use crate::team::UccTeam;
@@ -222,181 +222,16 @@ impl DataType {
     }
 }
 
-/// Non-blocking collective request handle.
-///
-/// Returned by convenience methods like [`UccTeam::allreduce`].
-/// Use [`UccCollectiveRequest::test`] to poll for completion.
-///
-/// Dropping an incomplete request intentionally leaks its UCC request rather
-/// than finalizing it while it is in flight, which would be undefined behavior.
-pub struct UccCollectiveRequest<'a> {
-    pub(crate) request: ucc_coll_req_h,
-    pub(crate) completed: std::cell::Cell<bool>,
-    _phantom: std::marker::PhantomData<&'a mut [u8]>,
-}
-
-impl<'a> UccCollectiveRequest<'a> {
-    /// Get the raw status value from the request.
-    ///
-    /// # Safety
-    /// This exposes the raw FFI status type. Prefer is_complete(), is_in_progress(),
-    /// or check() for idiomatic Rust code.
-    #[allow(non_upper_case_globals)]
-    pub(crate) fn raw_status(&self) -> ucc_status_t {
-        unsafe { ucc_collective_test(self.request) }
-    }
-
-    /// Check if the collective operation has completed.
-    ///
-    /// Returns true if the operation has completed (either successfully or with an error).
-    /// This does not advance the operation; it only checks the current status.
-    pub fn is_complete(&self) -> bool {
-        let status = self.raw_status();
-        status == ucc_status_t_UCC_OK || status < 0
-    }
-
-    /// Check if the collective operation is still in progress.
-    ///
-    /// Returns true while the operation is running: `UCC_INPROGRESS` (posted,
-    /// in progress) or `UCC_OPERATION_INITIALIZED` (initialized, not yet
-    /// posted). `UCC_ERR_NO_MESSAGE` is a genuine error, not an in-progress
-    /// state.
-    pub fn is_in_progress(&self) -> bool {
-        let status = self.raw_status();
-        status == ucc_status_t_UCC_INPROGRESS || status == ucc_status_t_UCC_OPERATION_INITIALIZED
-    }
-
-    /// Check the status of the collective operation.
-    ///
-    /// Returns Ok(()) if the operation has completed successfully.
-    /// Returns Err if the operation has completed with an error.
-    /// Returns Ok(()) if the operation is still in progress (caller should poll again).
-    ///
-    /// This is the recommended way to check status instead of peeking at raw fields.
-    #[allow(non_upper_case_globals)]
-    pub fn check(&self) -> Result<(), UccStatus> {
-        let status = self.raw_status();
-        match status {
-            ucc_status_t_UCC_OK => Ok(()),
-            ucc_status_t_UCC_INPROGRESS | ucc_status_t_UCC_OPERATION_INITIALIZED => Ok(()),
-            s if s < 0 => Err(UccStatus::from_raw(s)),
-            s => Err(UccStatus::Unknown(s)),
-        }
-    }
-
-    /// Test whether the collective operation has completed.
-    ///
-    /// Returns `Ok(true)` if the operation is complete, `Ok(false)` if
-    /// still in progress, or `Err` if the operation failed.
-    ///
-    /// Polls the request via the `ucc_collective_test()` wrapper (a
-    /// `static inline` accessor in the UCC header, reproduced in this module).
-    #[allow(non_upper_case_globals)]
-    pub fn test(&self) -> Result<bool, UccStatus> {
-        let status = unsafe {
-            // Safety: self.request is a valid handle from ucc_collective_init.
-            ucc_collective_test(self.request)
-        };
-        match status {
-            ucc_status_t_UCC_OK => {
-                self.completed.set(true);
-                Ok(true)
-            }
-            ucc_status_t_UCC_INPROGRESS | ucc_status_t_UCC_OPERATION_INITIALIZED => Ok(false),
-            s if s < 0 => Err(UccStatus::from_raw(s)),
-            s => Err(UccStatus::Unknown(s)),
-        }
-    }
-
-    /// Initialize `args` on `team` and post the operation.
-    ///
-    /// If the post fails, `Drop` finalizes the request, or leaks it if UCC
-    /// already marked it in progress.
-    ///
-    /// # Safety
-    /// `args` must be fully initialized, `team` must be a valid team handle,
-    /// and the buffers in `args` must be large enough for the operation and
-    /// stay valid for `'a`.
-    pub(crate) unsafe fn init_and_post(
-        args: &mut ucc_coll_args,
-        team: ucc_team_h,
-    ) -> Result<Self, UccStatus> {
-        let mut request: ucc_coll_req_h = std::ptr::null_mut();
-        check_status(ucc_collective_init(args, &mut request, team))?;
-        if request.is_null() {
-            return Err(UccStatus::Known(UccError::ErrNoResource));
-        }
-        let request = Self::new(request);
-        check_status(ucc_collective_post(request.request))?;
-        Ok(request)
-    }
-
-    pub(crate) fn new(request: ucc_coll_req_h) -> Self {
-        Self {
-            request,
-            completed: std::cell::Cell::new(false),
-            _phantom: std::marker::PhantomData,
-        }
-    }
-
-    /// Finalize the collective and report UCC's status.
-    ///
-    /// Dropping a finished collective also finalizes it, but ignores the
-    /// status. If the collective is still running, UCC refuses and returns
-    /// `ErrInvalidParam`, and the UCC request is leaked as in `Drop`.
-    ///
-    /// This consumes the collective, so it cannot be used afterwards:
-    ///
-    /// ```compile_fail,E0382
-    /// fn use_after_finalize(request: ucc::collective::UccCollectiveRequest<'_>) {
-    ///     let _ = request.finalize();
-    ///     let _ = request.test();
-    /// }
-    /// ```
-    pub fn finalize(mut self) -> Result<(), UccStatus> {
-        // Leave null behind so that `Drop` does not finalize it again.
-        let request = mem::replace(&mut self.request, std::ptr::null_mut());
-        // SAFETY: the handle came from ucc_collective_init, and only this
-        // method and `Drop` release it.
-        check_status(unsafe { ucc_collective_finalize(request) })
-    }
-}
-
-impl<'a> Drop for UccCollectiveRequest<'a> {
-    fn drop(&mut self) {
-        if self.request.is_null() {
-            return;
-        }
-        // ucc.h: ucc_collective_finalize is the only release path for a
-        // request — including after an error, where the handle is invalid
-        // for polling but must still be finalized (UCC's own wait loops
-        // break on status < 0 and finalize; the allocation stays valid
-        // until then). Finalizing while the operation is still posted and
-        // running would free state the TL transports still reference, so
-        // a running request is leaked instead.
-        let running = self.raw_status() == ucc_status_t_UCC_INPROGRESS;
-        if self.completed.get() || !running {
-            let request = mem::replace(&mut self.request, std::ptr::null_mut());
-            let _ = unsafe { ucc_collective_finalize(request) };
-        } else {
-            eprintln!(
-                "dropping a running UCC collective request; finalizing mid-flight \
-                 would free state the transports still use, so it is leaked"
-            );
-        }
-    }
-}
-
 /// Builder for UCC collective operations.
 ///
 /// Provides a type-safe, ergonomic API for constructing collective
 /// operations. Use the builder pattern to set all required fields,
 /// then call `init()` or `init_and_post()` to execute.
 ///
-/// Buffer pointers come from borrowed slices. Lifetime `'a` ties the
-/// builder to those buffers for construction; callers must also keep the
-/// buffers alive until the collective request is finalized (UCC does not
-/// copy payload data).
+/// UCC reads and writes the buffers while the collective runs, so the builder
+/// takes them by value and the [`UccCollective`] owns them.
+/// [`UccCollective::finalize`] gives them back as [`Buffers`]. If a call
+/// returns an error, its buffers are not returned.
 ///
 /// # Example
 ///
@@ -405,19 +240,18 @@ impl<'a> Drop for UccCollectiveRequest<'a> {
 /// # let lib = UccLib::init().unwrap();
 /// # let ctx = UccContext::new(lib.clone()).unwrap();
 /// # let team = UccTeam::new(ctx.clone()).unwrap();
-/// let mut buf = vec![1u8; 256];
 /// let coll = CollectiveBuilder::new(UccCollectiveType::Allreduce)
-///     .with_inplace(&mut buf)
+///     .with_inplace(vec![1u8; 256])
 ///     .with_count(256)
 ///     .with_dtype(DataType::Uchar)
 ///     .with_reduction_op(UccReductionOp::Sum)
-///     .init(&team)
+///     .init_and_post(&team)
 ///     .unwrap();
+/// while !coll.test().unwrap() {
+///     ctx.progress();
+/// }
+/// let result = coll.finalize().unwrap().dst;
 /// ```
-///
-/// Note: The input/output buffer slice must remain alive until the collective
-/// request completes. The lifetime `'a` on the returned `UccCollective<'a>`
-/// ties it to the buffer borrow.
 ///
 /// # Counts
 ///
@@ -439,20 +273,21 @@ impl<'a> Drop for UccCollectiveRequest<'a> {
 ///
 /// `init` returns `ErrInvalidParam`, without calling UCC, if:
 ///
-/// * a slice this rank uses is shorter than its count
+/// * a buffer this rank uses is missing or shorter than its count
 /// * the counts break the table above, or the root is outside the team
-/// * a rank other than the root broadcasts from [`Self::with_src`], which is
-///   read-only; use [`Self::with_inplace`]
 /// * the raw datatype is not a predefined one, or a flag needs an argument
 ///   the builder cannot set (timeout, memory handles)
 ///
 /// It returns `ErrNotSupported` for GatherV, ScatterV and AlltoallV, which
 /// need per-rank counts that the builder cannot express.
-pub struct CollectiveBuilder<'a> {
+///
+/// A broadcast uses only the source, and receives into it on every rank but
+/// the root. Barrier, FanIn and FanOut use no buffer. Only the root uses the
+/// destination of Reduce and Gather and the source of Scatter.
+pub struct CollectiveBuilder {
     coll_type: UccCollectiveType,
-    /// Host buffer for `src.info.buffer` (live until coll completes).
+    /// Not set by [`Self::with_inplace`], which only sets `dst`.
     src: Option<Buffer>,
-    /// Host buffer for `dst.info.buffer` (live until coll completes).
     dst: Option<Buffer>,
     count: Option<u64>,
     dst_count: Option<u64>,
@@ -461,24 +296,49 @@ pub struct CollectiveBuilder<'a> {
     root: Option<u64>,
     tag: Option<u16>,
     flags: u64,
-    _bufs: std::marker::PhantomData<&'a mut [u8]>,
 }
 
-#[derive(Clone, Copy)]
-struct Buffer {
-    ptr: *mut std::os::raw::c_void,
-    /// Length in bytes. `None` for a raw pointer, whose caller vouches for it.
-    len: Option<usize>,
-    writable: bool,
+enum Buffer {
+    Owned(Vec<u8>),
+    /// The caller vouches for the length and the lifetime.
+    Raw(*mut std::os::raw::c_void),
 }
 
 impl Buffer {
+    fn as_mut_ptr(&mut self) -> *mut std::os::raw::c_void {
+        match self {
+            Self::Owned(buf) => buf.as_mut_ptr().cast(),
+            Self::Raw(ptr) => *ptr,
+        }
+    }
+
     /// Whether the buffer holds `count` elements of `elem_size` bytes.
     fn holds(&self, count: u64, elem_size: usize) -> bool {
-        let needed = count.checked_mul(elem_size as u64);
-        self.len
-            .is_none_or(|len| needed.is_some_and(|needed| needed <= len as u64))
+        match self {
+            Self::Owned(buf) => count
+                .checked_mul(elem_size as u64)
+                .is_some_and(|needed| needed <= buf.len() as u64),
+            Self::Raw(_) => true,
+        }
     }
+
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Owned(buf) => buf,
+            Self::Raw(_) => Vec::new(),
+        }
+    }
+}
+
+/// The buffers of a finished collective.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Buffers {
+    /// The source. Empty if the collective was in place, had no source, or was
+    /// given a raw pointer.
+    pub src: Vec<u8>,
+    /// The destination, or the in-place buffer. Empty if there was none, or if
+    /// the collective was given a raw pointer.
+    pub dst: Vec<u8>,
 }
 
 /// Flags that need no argument beyond what [`CollectiveBuilder`] sets.
@@ -493,7 +353,7 @@ const SUPPORTED_FLAGS: u64 = (ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE
     | ucc_coll_args_hints_t_UCC_COLL_ARGS_HINT_OPTIMIZE_LATENCY)
     as u64;
 
-impl<'a> CollectiveBuilder<'a> {
+impl CollectiveBuilder {
     /// Create a new collective builder with the specified collective type.
     pub fn new(coll_type: UccCollectiveType) -> Self {
         Self {
@@ -507,43 +367,26 @@ impl<'a> CollectiveBuilder<'a> {
             root: None,
             tag: None,
             flags: 0,
-            _bufs: std::marker::PhantomData,
         }
     }
 
-    /// Set the source buffer from an immutable byte slice.
-    ///
-    /// The memory must remain valid until the collective request is finalized.
-    pub fn with_src(mut self, src: &'a [u8]) -> Self {
-        self.src = Some(Buffer {
-            ptr: src.as_ptr() as *mut std::os::raw::c_void,
-            len: Some(src.len()),
-            writable: false,
-        });
+    /// Set the source buffer.
+    pub fn with_src(mut self, src: Vec<u8>) -> Self {
+        self.src = Some(Buffer::Owned(src));
         self
     }
 
-    /// Set the destination buffer from a mutable byte slice.
-    ///
-    /// The memory must remain valid until the collective request is finalized.
-    pub fn with_dst(mut self, dst: &'a mut [u8]) -> Self {
-        self.dst = Some(Buffer {
-            ptr: dst.as_mut_ptr() as *mut std::os::raw::c_void,
-            len: Some(dst.len()),
-            writable: true,
-        });
+    /// Set the destination buffer.
+    pub fn with_dst(mut self, dst: Vec<u8>) -> Self {
+        self.dst = Some(Buffer::Owned(dst));
         self
     }
 
-    /// Set both source and destination to the same in-place buffer.
-    pub fn with_inplace(mut self, buf: &'a mut [u8]) -> Self {
-        let buffer = Buffer {
-            ptr: buf.as_mut_ptr() as *mut std::os::raw::c_void,
-            len: Some(buf.len()),
-            writable: true,
-        };
-        self.src = Some(buffer);
-        self.dst = Some(buffer);
+    /// Use one buffer as both source and destination. It comes back as
+    /// [`Buffers::dst`].
+    pub fn with_inplace(mut self, buf: Vec<u8>) -> Self {
+        self.src = None;
+        self.dst = Some(Buffer::Owned(buf));
         self.flags |= ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE as u64;
         self
     }
@@ -551,31 +394,23 @@ impl<'a> CollectiveBuilder<'a> {
     /// Set a raw source pointer (advanced).
     ///
     /// # Safety
-    /// `src` must point to a valid host buffer that remains live until the
-    /// collective request is finalized. Its length is not checked: it must hold
+    /// `src` must point to a valid host buffer that nothing else uses until the
+    /// collective completes, even if it is dropped earlier. Its length is not checked: it must hold
     /// the elements given by [`Self::with_count`].
     /// It must also be writable for a broadcast on a rank other than the root.
     pub unsafe fn with_src_ptr(mut self, src: *mut std::os::raw::c_void) -> Self {
-        self.src = Some(Buffer {
-            ptr: src,
-            len: None,
-            writable: true,
-        });
+        self.src = Some(Buffer::Raw(src));
         self
     }
 
     /// Set a raw destination pointer (advanced).
     ///
     /// # Safety
-    /// `dst` must point to a valid host buffer that remains live until the
-    /// collective request is finalized. Its length is not checked: it must hold
+    /// `dst` must point to a valid host buffer that nothing else uses until the
+    /// collective completes, even if it is dropped earlier. Its length is not checked: it must hold
     /// the elements given by [`Self::with_dst_count`].
     pub unsafe fn with_dst_ptr(mut self, dst: *mut std::os::raw::c_void) -> Self {
-        self.dst = Some(Buffer {
-            ptr: dst,
-            len: None,
-            writable: true,
-        });
+        self.dst = Some(Buffer::Raw(dst));
         self
     }
 
@@ -635,12 +470,12 @@ impl<'a> CollectiveBuilder<'a> {
 
     /// Initialize the collective operation (without posting).
     ///
-    /// Returns a [`UccCollective<'a>`] that can be posted later via `post()`.
+    /// Returns a [`UccCollective`] that can be posted later via `post()`.
     /// See [`CollectiveBuilder`] for the arguments it refuses.
     #[must_use = "Result should be checked"]
-    pub fn init(self, team: &UccTeam) -> Result<UccCollective<'a>, UccStatus> {
-        let mut args = self.build_args()?;
+    pub fn init(mut self, team: &UccTeam) -> Result<UccCollective, UccStatus> {
         self.check_args(team.ep()?, u64::from(team.size()?))?;
+        let mut args = self.build_args();
         let mut coll_req: ucc_coll_req_h = std::ptr::null_mut();
         let status = unsafe {
             // SAFETY: args is fully initialized POD, check_args matched its
@@ -654,8 +489,13 @@ impl<'a> CollectiveBuilder<'a> {
         Ok(UccCollective {
             request: coll_req,
             coll_type: self.coll_type,
-            _team: team.clone(),
-            _phantom: std::marker::PhantomData,
+            team: team.clone(),
+            // Moving a Vec does not move its contents, so the pointers in
+            // `args` stay valid.
+            buffers: Buffers {
+                src: self.src.map_or_else(Vec::new, Buffer::into_vec),
+                dst: self.dst.map_or_else(Vec::new, Buffer::into_vec),
+            },
         })
     }
 
@@ -665,8 +505,8 @@ impl<'a> CollectiveBuilder<'a> {
     /// `ucc_collective_init_and_post` always returns
     /// `UCC_ERR_NOT_IMPLEMENTED`, so it is not used.
     #[must_use = "Result should be checked"]
-    pub fn init_and_post(self, team: &UccTeam) -> Result<UccCollective<'a>, UccStatus> {
-        let collective = self.init(team)?;
+    pub fn init_and_post(self, team: &UccTeam) -> Result<UccCollective, UccStatus> {
+        let mut collective = self.init(team)?;
         collective.post()?;
         Ok(collective)
     }
@@ -679,9 +519,6 @@ impl<'a> CollectiveBuilder<'a> {
         use UccCollectiveType::*;
         const INVALID: UccStatus = UccStatus::Known(UccError::ErrInvalidParam);
 
-        let (Some(src), Some(dst)) = (self.src, self.dst) else {
-            return Err(INVALID);
-        };
         let elem_size = match self.datatype {
             None => DataType::Uint8.size_in_bytes(),
             Some(raw) => DataType::from_raw(raw).ok_or(INVALID)?.size_in_bytes(),
@@ -711,7 +548,7 @@ impl<'a> CollectiveBuilder<'a> {
                 return Err(UccStatus::Known(UccError::ErrNotSupported));
             }
             // UCC receives into the source buffer on every rank but the root.
-            Broadcast => (is_root || src.writable, true, false),
+            Broadcast => (true, true, false),
             Allreduce => (count == dst_count, true, true),
             Reduce => (!is_root || count == dst_count, true, is_root),
             Allgather if in_place => (divides(dst_count), true, true),
@@ -724,8 +561,13 @@ impl<'a> CollectiveBuilder<'a> {
             ReduceScatter if in_place => (divides(dst_count), true, true),
             ReduceScatter => (is_total(count, dst_count), true, true),
         };
-        let fits = (!uses_src || src.holds(count, elem_size))
-            && (!uses_dst || dst.holds(dst_count, elem_size));
+        let inplace_src = self.dst.as_ref().filter(|_| in_place);
+        let src = self.src.as_ref().or(inplace_src);
+        let holds = |buffer: Option<&Buffer>, count| {
+            buffer.is_some_and(|buffer| buffer.holds(count, elem_size))
+        };
+        let fits =
+            (!uses_src || holds(src, count)) && (!uses_dst || holds(self.dst.as_ref(), dst_count));
         if counts_agree && fits {
             Ok(())
         } else {
@@ -734,21 +576,22 @@ impl<'a> CollectiveBuilder<'a> {
     }
 
     /// Build the internal `ucc_coll_args` struct from builder state.
-    fn build_args(&self) -> Result<ucc_coll_args, UccStatus> {
-        let src = self
-            .src
-            .ok_or(UccStatus::Known(UccError::ErrInvalidParam))?;
-        let dst = self
-            .dst
-            .ok_or(UccStatus::Known(UccError::ErrInvalidParam))?;
+    fn build_args(&mut self) -> ucc_coll_args {
+        // UCC wants a pointer even for a buffer it does not use.
+        let unused = std::ptr::NonNull::dangling().as_ptr();
+        let dst = self.dst.as_mut().map_or(unused, Buffer::as_mut_ptr);
+        let src = match &mut self.src {
+            Some(src) => src.as_mut_ptr(),
+            None => dst,
+        };
         let count = self.count.unwrap_or(1);
         let datatype = self.datatype.unwrap_or(DataType::Uint8.as_raw() as u32);
 
         // SAFETY: ucc_coll_args is a POD struct; we initialize all fields explicitly.
         let mut args: ucc_coll_args = unsafe { std::mem::zeroed() };
         args.coll_type = self.coll_type.as_raw();
-        args.src.info.buffer = src.ptr;
-        args.dst.info.buffer = dst.ptr;
+        args.src.info.buffer = src;
+        args.dst.info.buffer = dst;
         args.src.info.count = count;
         args.src.info.datatype = datatype as ucc_datatype_t;
         args.dst.info.count = self.dst_count.unwrap_or(count);
@@ -779,25 +622,27 @@ impl<'a> CollectiveBuilder<'a> {
             data: std::ptr::null_mut(),
         };
         args.timeout = 0.0;
-        Ok(args)
+        args
     }
 }
 
 /// An initialized collective operation ready to be posted.
 ///
-/// Holds the collective request handle until the operation completes.
-/// Dropping a collective that is still running leaks its UCC request, because
-/// UCC cannot finalize it. A collective built with the persistent flag can be
-/// posted again once it has completed.
+/// Owns the UCC request and the buffers. A collective built with the persistent
+/// flag can be posted again once it has completed.
+///
+/// Dropping or finalizing a collective that is still running leaks the request
+/// and its buffers, because UCC may still use them. It also leaks a clone of the
+/// team, so the team and its context are never destroyed.
 #[must_use = "Collective operations should be posted and waited on"]
-pub struct UccCollective<'a> {
+pub struct UccCollective {
     request: ucc_coll_req_h,
     coll_type: UccCollectiveType,
-    _team: UccTeam,
-    _phantom: std::marker::PhantomData<&'a mut [u8]>,
+    team: UccTeam,
+    buffers: Buffers,
 }
 
-impl<'a> UccCollective<'a> {
+impl UccCollective {
     /// Get the raw status value from the request.
     ///
     /// # Safety
@@ -848,9 +693,9 @@ impl<'a> UccCollective<'a> {
 
     /// Post the collective operation for asynchronous execution.
     ///
-    /// Returns immediately — the collective runs asynchronously.
-    /// Use `request()` to get the raw handle for completion testing.
-    pub fn post(&self) -> Result<(), UccStatus> {
+    /// Returns immediately — the collective runs asynchronously. Call
+    /// [`Self::test`] and progress the context until it completes.
+    pub fn post(&mut self) -> Result<(), UccStatus> {
         let status = unsafe {
             // Safety: self.request is a valid collective request handle from ucc_collective_init.
             ucc_collective_post(self.request)
@@ -869,6 +714,9 @@ impl<'a> UccCollective<'a> {
     /// The `ee` and `event` must be valid and obtained from the execution engine
     /// (e.g., via `UccExecutionEngine::wait_event()`). The event must remain
     /// valid for the duration of the triggered post call.
+    ///
+    /// Until the event fires, UCC reports the collective as not posted. Do not
+    /// drop or finalize it, or call [`Self::buffers_mut`], before it completes.
     pub unsafe fn triggered_post(
         &self,
         ee: &crate::event_engine::UccExecutionEngine,
@@ -878,32 +726,61 @@ impl<'a> UccCollective<'a> {
         check_status(status)
     }
 
-    /// Finalize the collective and report UCC's status.
+    /// Finalize the collective and return its buffers.
     ///
-    /// Dropping a finished collective also finalizes it, but ignores the
-    /// status. If the collective is still running, UCC refuses and returns
-    /// `ErrInvalidParam`, and the UCC request is leaked as in `Drop`.
+    /// Works on a collective that completed or was never posted. Otherwise the
+    /// buffers are leaked, because UCC may still use them:
+    ///
+    /// * if it is still running, this returns `InProgress`, and also leaks the
+    ///   UCC request and a clone of the team
+    /// * if it failed, this returns the error it failed with
+    ///
+    /// Dropping the collective does the same, but does not return anything.
     ///
     /// This consumes the collective, so it cannot be used afterwards:
     ///
     /// ```compile_fail,E0382
-    /// fn use_after_finalize(collective: ucc::collective::UccCollective<'_>) {
+    /// fn use_after_finalize(collective: ucc::collective::UccCollective) {
     ///     let _ = collective.finalize();
     ///     let _ = collective.test();
     /// }
     /// ```
-    pub fn finalize(mut self) -> Result<(), UccStatus> {
-        // Leave null behind so that `Drop` does not finalize it again.
-        let request = mem::replace(&mut self.request, std::ptr::null_mut());
-        // SAFETY: the handle came from ucc_collective_init, and only this
-        // method and `Drop` release it.
-        check_status(unsafe { ucc_collective_finalize(request) })
+    pub fn finalize(mut self) -> Result<Buffers, UccStatus> {
+        self.release()
     }
 
-    /// Get the raw request handle for internal use.
-    #[allow(dead_code)]
-    pub(crate) fn request(&self) -> ucc_coll_req_h {
-        self.request
+    /// [`Self::finalize`], leaving nothing for `Drop` to release.
+    fn release(&mut self) -> Result<Buffers, UccStatus> {
+        let status = self.raw_status();
+        let request = mem::replace(&mut self.request, std::ptr::null_mut());
+        let buffers = mem::take(&mut self.buffers);
+        if status == ucc_status_t_UCC_INPROGRESS {
+            // UCC cannot finalize a running request, and forbids destroying
+            // its team.
+            mem::forget(buffers);
+            mem::forget(self.team.clone());
+            return Err(UccStatus::from_raw(status));
+        }
+        // SAFETY: the handle came from ucc_collective_init and is released once.
+        let finalized = check_status(unsafe { ucc_collective_finalize(request) });
+        if status < 0 {
+            // Other transfers of a failed collective may still be pending.
+            mem::forget(buffers);
+            return Err(UccStatus::from_raw(status));
+        }
+        finalized.map(|()| buffers)
+    }
+
+    /// The source and the destination, to read or change them between the posts
+    /// of a persistent collective. Laid out as in [`Buffers`].
+    ///
+    /// Returns `None` while the collective is running and after it failed.
+    pub fn buffers_mut(&mut self) -> Option<(&mut [u8], &mut [u8])> {
+        let status = self.raw_status();
+        if status != ucc_status_t_UCC_OK && status != ucc_status_t_UCC_OPERATION_INITIALIZED {
+            return None;
+        }
+        Some((&mut self.buffers.src, &mut self.buffers.dst))
     }
 
     /// Test whether this collective has completed.
@@ -930,23 +807,13 @@ impl<'a> UccCollective<'a> {
     }
 }
 
-impl<'a> Drop for UccCollective<'a> {
+impl Drop for UccCollective {
     fn drop(&mut self) {
         if self.request.is_null() {
             return;
         }
-        // Only the current status counts: a persistent request can be running
-        // again after it completed once. UCC refuses to finalize a running
-        // request, so it is leaked.
-        let running = self.raw_status() == ucc_status_t_UCC_INPROGRESS;
-        if !running {
-            let request = mem::replace(&mut self.request, std::ptr::null_mut());
-            let _ = unsafe { ucc_collective_finalize(request) };
-        } else {
-            eprintln!(
-                "dropping a running UCC collective; finalizing mid-flight \
-                 would free state the transports still use, so it is leaked"
-            );
+        if self.release() == Err(UccStatus::Known(UccError::InProgress)) {
+            eprintln!("dropping a running UCC collective; it and its buffers are leaked");
         }
     }
 }
@@ -1121,14 +988,11 @@ mod tests {
             .datatype;
         assert_eq!(typed, raw);
         // The stored value flows verbatim into ucc_coll_args.info.datatype.
-        let src = [0u8; 8];
-        let mut dst = [0u8; 8];
         let args = CollectiveBuilder::new(UccCollectiveType::Allreduce)
             .with_dtype(DataType::Float64)
-            .with_src(&src)
-            .with_dst(&mut dst)
-            .build_args()
-            .unwrap();
+            .with_src(vec![0; 8])
+            .with_dst(vec![0; 8])
+            .build_args();
         // SAFETY: build_args fully initializes both operands' union fields.
         unsafe {
             assert_eq!(args.src.info.datatype, DataType::Float64.as_raw());
@@ -1138,11 +1002,9 @@ mod tests {
 
     #[test]
     fn inplace_builder_sets_in_place_flag() {
-        let mut buf = [0u8; 4];
         let args = CollectiveBuilder::new(UccCollectiveType::Allreduce)
-            .with_inplace(&mut buf)
-            .build_args()
-            .unwrap();
+            .with_inplace(vec![0; 4])
+            .build_args();
         assert_ne!(
             args.flags & ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE as u64,
             0
@@ -1157,15 +1019,12 @@ mod tests {
 
     #[test]
     fn tag_builder_sets_tag_mask_bit() {
-        let src = [0u8; 4];
-        let mut dst = [0u8; 4];
         let args = CollectiveBuilder::new(UccCollectiveType::Allreduce)
-            .with_src(&src)
-            .with_dst(&mut dst)
+            .with_src(vec![0; 8])
+            .with_dst(vec![0; 8])
             .with_count(1)
             .with_tag(42)
-            .build_args()
-            .unwrap();
+            .build_args();
         assert_ne!(args.tag, 0);
         // tl_ucp honors the user tag only when this bit is set; otherwise it
         // substitutes a sequence number and cross-matching breaks.
@@ -1182,14 +1041,11 @@ mod tests {
 
     #[test]
     fn plain_builder_leaves_flags_and_tag_mask_zero() {
-        let src = [0u8; 4];
-        let mut dst = [0u8; 4];
         let args = CollectiveBuilder::new(UccCollectiveType::Allreduce)
-            .with_src(&src)
-            .with_dst(&mut dst)
+            .with_src(vec![0; 8])
+            .with_dst(vec![0; 8])
             .with_count(1)
-            .build_args()
-            .unwrap();
+            .build_args();
         assert_eq!(args.flags, 0);
         assert_eq!(args.tag, 0);
         assert_eq!(
@@ -1212,16 +1068,13 @@ mod tests {
 
     #[test]
     fn test_collective_builder_dst_count() {
-        let src_buf = [1u8; 4];
-        let mut dst_buf = [0u8; 16];
         let args = CollectiveBuilder::new(UccCollectiveType::Allgather)
             .with_count(4)
             .with_dst_count(16)
             .with_dtype(DataType::Uchar)
-            .with_src(&src_buf)
-            .with_dst(&mut dst_buf)
-            .build_args()
-            .unwrap();
+            .with_src(vec![1; 4])
+            .with_dst(vec![0; 16])
+            .build_args();
         unsafe {
             assert_eq!(args.src.info.count, 4);
         }
@@ -1242,8 +1095,8 @@ mod tests {
         (dst_len, dst_count): (usize, u64),
     ) -> Result<(), UccStatus> {
         CollectiveBuilder::new(ty)
-            .with_src(&vec![0; src_len])
-            .with_dst(&mut vec![0; dst_len])
+            .with_src(vec![0; src_len])
+            .with_dst(vec![0; dst_len])
             .with_count(count)
             .with_dst_count(dst_count)
             .with_dtype(DataType::Int32)
@@ -1317,7 +1170,7 @@ mod tests {
         use UccCollectiveType::*;
         let run = |ty, rank, len: usize, count| {
             CollectiveBuilder::new(ty)
-                .with_inplace(&mut vec![0; len])
+                .with_inplace(vec![0; len])
                 .with_count(count)
                 .check_args(rank, 4)
         };
@@ -1339,7 +1192,8 @@ mod tests {
         // UCC writes a broadcast into the source on every rank but the root.
         assert_eq!(run(Broadcast, 1, 8, 8), OK);
         assert_eq!(run(Broadcast, 1, 7, 8), INVALID);
-        assert_eq!(check(Broadcast, 1, (32, 8), (32, 8)), INVALID);
+        assert_eq!(check(Broadcast, 1, (32, 8), (0, 8)), OK);
+        assert_eq!(check(Broadcast, 1, (31, 8), (32, 8)), INVALID);
     }
 
     #[test]
@@ -1379,127 +1233,75 @@ mod tests {
         }
         // Raw pointers carry no length, so only the counts are checked.
         assert_eq!(base(Allreduce).with_count(1 << 40).check_args(0, 4), OK);
-        assert_eq!(CollectiveBuilder::new(Barrier).check_args(0, 4), INVALID);
+        assert_eq!(CollectiveBuilder::new(Barrier).check_args(0, 4), OK);
+    }
+
+    #[test]
+    fn check_args_wants_only_the_buffers_a_rank_uses() {
+        use UccCollectiveType::*;
+        // (type, rank, needs a source, needs a destination)
+        for (ty, rank, needs_src, needs_dst) in [
+            (Allreduce, 0, true, true),
+            (Broadcast, 0, true, false),
+            (Broadcast, 1, true, false),
+            (Reduce, 0, true, true),
+            (Reduce, 1, true, false),
+            (Gather, 1, true, false),
+            (Scatter, 1, false, true),
+        ] {
+            let case = format!("{ty:?} on rank {rank}");
+            let expect = |ok| if ok { OK } else { INVALID };
+            let new = || CollectiveBuilder::new(ty);
+            let only_src = new().with_src(vec![0]).check_args(rank, 4);
+            assert_eq!(only_src, expect(!needs_dst), "{case}: only a source");
+            let only_dst = new().with_dst(vec![0]).check_args(rank, 4);
+            assert_eq!(only_dst, expect(!needs_src), "{case}: only a destination");
+        }
     }
 
     #[test]
     fn with_flags_keeps_the_in_place_flag() {
         let in_place = ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE as u64;
-        let mut buf = [0; 4];
         let builder = CollectiveBuilder::new(UccCollectiveType::Allreduce);
         assert_eq!(builder.with_flags(2).flags, 2);
         let builder = CollectiveBuilder::new(UccCollectiveType::Allreduce);
-        let builder = builder.with_inplace(&mut buf).with_flags(2);
+        let builder = builder.with_inplace(vec![0; 4]).with_flags(2);
         assert_eq!(builder.flags, in_place | 2);
     }
 
     #[test]
-    fn test_raw_status_ok() {
-        // Test that raw_status returns the correct value for a completed request
-        // This test will be a compile-time check that the method exists
-        let _fn_exists: fn(&UccCollectiveRequest<'static>) -> ucc_status_t =
-            UccCollectiveRequest::<'static>::raw_status;
-    }
-
-    #[test]
-    fn test_is_complete_true() {
-        // Test that is_complete returns true for completed operations
-        // This test will be a compile-time check that the method exists
-        let _fn_exists: fn(&UccCollectiveRequest<'static>) -> bool =
-            UccCollectiveRequest::<'static>::is_complete;
-    }
-
-    #[test]
-    fn test_is_in_progress_inprogress() {
-        // Test that is_in_progress returns true for INPROGRESS status
-        // This test will be a compile-time check that the method exists
-        let _fn_exists: fn(&UccCollectiveRequest<'static>) -> bool =
-            UccCollectiveRequest::<'static>::is_in_progress;
-    }
-
-    #[test]
-    fn test_is_in_progress_no_message() {
-        // Existence check for is_in_progress. Note: UCC_ERR_NO_MESSAGE is a
-        // genuine error status, not an in-progress state (#17).
-        let _fn_exists: fn(&UccCollectiveRequest<'static>) -> bool =
-            UccCollectiveRequest::<'static>::is_in_progress;
-    }
-
-    #[test]
-    fn test_check_error() {
-        // Test that check returns Err for error status
-        // This test will be a compile-time check that the method exists
-        let _fn_exists: fn(&UccCollectiveRequest<'static>) -> Result<(), UccStatus> =
-            UccCollectiveRequest::<'static>::check;
-    }
-
-    #[test]
-    fn finalize_reports_success() {
+    fn finalize_returns_the_buffers() {
         let ctx = UccContext::new(UccLib::init().unwrap()).unwrap();
         let team = UccTeam::new(ctx.clone()).unwrap();
-        let (send, mut recv) = ([7u8; 4], [0u8; 4]);
-        let request = team.allgather(&send, &mut recv, DataType::Uint8).unwrap();
-        while !request.test().unwrap() {
-            ctx.progress();
-        }
-        assert_eq!(request.finalize(), Ok(()));
-        assert_eq!(recv, send);
-
-        let mut buf = [7u8; 4];
-        let builder = CollectiveBuilder::new(UccCollectiveType::Allreduce)
-            .with_inplace(&mut buf)
-            .with_count(4);
-        let collective = builder.init(&team).unwrap();
-        collective.post().unwrap();
+        let (src, dst) = (vec![7u8; 4], vec![0u8; 4]);
+        let addresses = (src.as_ptr(), dst.as_ptr());
+        let collective = team.allgather(src, dst, DataType::Uint8).unwrap();
         while !collective.test().unwrap() {
             ctx.progress();
         }
-        assert_eq!(collective.finalize(), Ok(()));
+        let buffers = collective.finalize().unwrap();
+        assert_eq!((buffers.src.as_ptr(), buffers.dst.as_ptr()), addresses);
+        assert_eq!((buffers.src, buffers.dst), (vec![7; 4], vec![7; 4]));
 
-        // A collective that was never posted can be finalized too.
-        let builder = CollectiveBuilder::new(UccCollectiveType::Allreduce).with_inplace(&mut buf);
-        assert_eq!(builder.init(&team).unwrap().finalize(), Ok(()));
+        // A collective that was never posted returns its buffer unchanged.
+        let collective = CollectiveBuilder::new(UccCollectiveType::Allreduce)
+            .with_inplace(vec![7; 4])
+            .init(&team)
+            .unwrap();
+        let buffers = collective.finalize().unwrap();
+        assert_eq!((buffers.src, buffers.dst), (vec![], vec![7; 4]));
+        // Nothing was leaked, so this is the last clone of the team.
+        assert_eq!(team.destroy(), Ok(()));
     }
 
     #[test]
-    fn allgather_counts_zero_send_elems() {
-        let lib = UccLib::init().unwrap();
-        let ctx = UccContext::new(lib.clone()).unwrap();
+    fn allgather_of_nothing() {
+        let ctx = UccContext::new(UccLib::init().unwrap()).unwrap();
         let team = UccTeam::new(ctx.clone()).unwrap();
-        let team_size = 1;
-        let send_elems = 0;
-        let send_buf: &[u8] = &[];
-        let mut recv_buf = vec![0u8; team_size * send_elems];
-
-        let request = team
-            .allgather(send_buf, &mut recv_buf, DataType::Uint8)
-            .unwrap();
-        while !request.test().unwrap() {
+        let collective = team.allgather(vec![], vec![], DataType::Uint8).unwrap();
+        while !collective.test().unwrap() {
             ctx.progress();
         }
-        assert_eq!(request.raw_status(), ucc_status_t_UCC_OK);
-        drop(request);
-
-        assert!(recv_buf.is_empty());
-    }
-
-    #[test]
-    fn allgather_counts_single_rank() {
-        let lib = UccLib::init().unwrap();
-        let ctx = UccContext::new(lib.clone()).unwrap();
-        let team = UccTeam::new(ctx.clone()).unwrap();
-        let send_buf = [1u8, 2, 3, 4];
-        let mut recv_buf = [0u8; 4];
-
-        let request = team
-            .allgather(&send_buf, &mut recv_buf, DataType::Uint8)
-            .unwrap();
-        while !request.test().unwrap() {
-            ctx.progress();
-        }
-        assert_eq!(request.raw_status(), ucc_status_t_UCC_OK);
-        drop(request);
-
-        assert_eq!(recv_buf, send_buf);
+        assert_eq!(collective.finalize(), Ok(Buffers::default()));
     }
 }

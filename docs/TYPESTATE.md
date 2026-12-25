@@ -98,7 +98,7 @@ in which case option 2.
   `ucc_lib_get_attr(lib, THREAD_MODE)` and construct Multi handles only if it
   reports Multi (defense in depth). Single-mode constructors return the
   non-Send types and never produce Multi handles.
-- `UccLibInner::finalized` becomes `AtomicBool` (required for any `Sync`).
+- The library is released once, by its last owner (see the implementation notes).
 
 ## Tests / compile-time assertions
 - Compile-time: Multi lib is `Send + Sync`; Multi context `Send` (+`Sync` if
