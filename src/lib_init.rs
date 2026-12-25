@@ -336,6 +336,13 @@ impl Drop for UccLib {
 #[must_use = "Library params should be used to initialize the library"]
 pub struct UccLibParams(ucc_lib_params);
 
+impl UccLibParams {
+    /// Raw params (crate-internal; used by the #72 Multi typestate).
+    pub(crate) fn raw(&self) -> &ucc_lib_params {
+        &self.0
+    }
+}
+
 impl Default for UccLibParams {
     fn default() -> Self {
         // Safety: ucc_lib_params is a POD struct with no pointers or discriminants

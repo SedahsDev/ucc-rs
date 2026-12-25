@@ -51,6 +51,9 @@ mod bindings {
 // Re-export status types at crate root for ergonomic access
 pub use status::{check_status, UccError, UccStatus};
 
+// Multi-mode Send/Sync typestate handles (issue #72).
+pub use typestate::{UccContextMulti, UccLibMulti, UccTeamMulti};
+
 /// UCC version the committed `src/bindings.rs` was generated from (#33).
 ///
 /// Single source of truth is the `BINDINGS_UCC_VERSION` sentinel in `build.rs`,
@@ -67,6 +70,7 @@ pub mod lib_init;
 pub mod memory;
 pub mod status;
 pub mod team;
+pub mod typestate;
 
 #[cfg(test)]
 mod bindings_version_tests {
