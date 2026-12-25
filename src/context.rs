@@ -141,9 +141,12 @@ impl Drop for UccContextConfig {
 
 /// Internal shared state for UccContext — Arc-backed so clones share the
 /// same C handle and `ucc_context_destroy` is called exactly once.
-/// Whether the handle may be shared across threads (`Send + Sync`) is gated
-/// on UCC's thread-safety contract (issue #70); the raw pointer currently
-/// keeps the handle `!Send + !Sync` regardless of Arc vs Rc.
+/// UCC thread mode is library-wide (SINGLE/FUNNELED/MULTIPLE), not per-handle:
+/// under MULTIPLE any thread may invoke UCC operations. A blanket `Send + Sync`
+/// is deliberately NOT added — `Arc<T>` is `Send` only when `T: Send + Sync`, and
+/// `Sync` on `UccTeam` would assert concurrent `&UccTeam` use is safe, which UCC
+/// forbids (no concurrent collectives on one team). Shareability is deferred
+/// behind a typestate (issue #70).
 struct UccContextInner {
     handle: ucc_context_h,
     _lib: UccLib,
@@ -511,7 +514,8 @@ mod tests {
 
     #[test]
     fn test_ucc_context_trait_bounds() {
-        // UccContext is Clone but NOT Send — raw FFI handles don't impl Send
+        // UccContext is Clone but currently !Send/!Sync — raw FFI handles;
+        // Send/Sync deferred behind a typestate (issue #70).
         assert_impl_all!(UccContext: Clone);
     }
 

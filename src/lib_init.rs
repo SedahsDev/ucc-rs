@@ -168,9 +168,12 @@ impl Drop for UccLibConfig {
 
 /// Internal shared state for UccLib — Arc-backed so clones share the
 /// same C handle and `ucc_finalize` is called exactly once.
-/// Whether the handle may be shared across threads (`Send + Sync`) is gated
-/// on UCC's thread-safety contract (issue #70); the raw pointer currently
-/// keeps the handle `!Send + !Sync` regardless of Arc vs Rc.
+/// UCC thread mode is library-wide (SINGLE/FUNNELED/MULTIPLE), not per-handle:
+/// under MULTIPLE any thread may invoke UCC operations. A blanket `Send + Sync`
+/// is deliberately NOT added — `Arc<T>` is `Send` only when `T: Send + Sync`, and
+/// `Sync` on `UccTeam` would assert concurrent `&UccTeam` use is safe, which UCC
+/// forbids (no concurrent collectives on one team). Shareability is deferred
+/// behind a typestate (issue #70).
 struct UccLibInner {
     handle: ucc_lib_h,
     finalized: std::cell::Cell<bool>,
@@ -545,8 +548,9 @@ mod tests {
 
     #[test]
     fn test_ucc_lib_clone_trait() {
-        // UccLib is Clone but NOT Send — raw FFI handle (*mut ucc_lib_info)
-        // doesn't implement Send. UCC handles are thread-local by design.
+        // UccLib is Clone but currently !Send/!Sync — raw FFI handle (*mut ucc_lib_info).
+        // UCC thread mode is library-wide (not a per-handle "thread-local" rule);
+        // Send/Sync deferred behind a typestate (issue #70).
         assert_impl_all!(UccLib: Clone);
     }
 

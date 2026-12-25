@@ -136,9 +136,12 @@ impl Default for UccMemMapParams {
 
 /// Internal shared state for UccTeam — Arc-backed so clones share the
 /// same C handle and `ucc_team_destroy` is called exactly once.
-/// Whether the handle may be shared across threads (`Send + Sync`) is gated
-/// on UCC's thread-safety contract (issue #70); the raw pointer currently
-/// keeps the handle `!Send + !Sync` regardless of Arc vs Rc.
+/// UCC thread mode is library-wide (SINGLE/FUNNELED/MULTIPLE), not per-handle:
+/// under MULTIPLE any thread may invoke UCC operations. A blanket `Send + Sync`
+/// is deliberately NOT added — `Arc<T>` is `Send` only when `T: Send + Sync`, and
+/// `Sync` on `UccTeam` would assert concurrent `&UccTeam` use is safe, which UCC
+/// forbids (no concurrent collectives on one team). Shareability is deferred
+/// behind a typestate (issue #70).
 struct UccTeamInner {
     handle: ucc_team_h,
     _ctx: UccContext,
@@ -1222,7 +1225,9 @@ mod tests {
 
     #[test]
     fn test_ucc_team_trait_bounds() {
-        // UccTeam is Clone but NOT Send — raw FFI handles don't impl Send
+        // UccTeam is Clone but currently !Send/!Sync — raw FFI handles; Send/Sync
+        // deferred behind a typestate (issue #70). UCC forbids concurrent
+        // collectives on one team, so blanket Sync would be unsound.
         assert_impl_all!(UccTeam: Clone);
     }
 
