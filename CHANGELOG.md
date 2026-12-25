@@ -42,6 +42,8 @@
 - Add edge-case tests for allgather_counts: `allgather_counts_zero_send_elems` and `allgather_counts_single_rank` (#49)
 
 ### Fixes
+- `CollectiveBuilder::init` checks its arguments before calling UCC. Safe code could make UCC read and write outside the slices, or crash, with a count larger than the buffer, counts that disagree, a `with_src` broadcast on a non-root rank, a GatherV, ScatterV or AlltoallV, or an invalid `with_dtype_raw` value. These now return `ErrInvalidParam` (`ErrNotSupported` for the V types). See the `CollectiveBuilder` docs for the count each collective expects.
+- `CollectiveBuilder::init` refuses the timeout and memory-handle flags, because the builder cannot set the arguments they need, and `with_flags` no longer clears the flag set by `with_inplace`.
 - `UccTeam`'s collective methods and `CollectiveBuilder::init_and_post` no longer fail on every call. They called UCC's `ucc_collective_init_and_post`, which always returns `UCC_ERR_NOT_IMPLEMENTED`; they now initialize and then post. `UccTeam::scatter` still returns `ErrNotSupported` for host buffers, because UCC 1.9.0 has no scatter algorithm for them.
 - `UccTeam::{reduce, gather, scatter, alltoall}` return `ErrInvalidParam` for a buffer that is too small, instead of letting UCC write or read past it. `bcast`, `reduce`, `gather` and `scatter` do the same for a root outside the team, and `alltoall` for a count that is not a multiple of the team size.
 - `UccTeam::gather` and `UccTeam::scatter` pass UCC the total element count on the root side, not the per-rank count.

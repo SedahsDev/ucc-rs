@@ -5,23 +5,31 @@
 
 use crate::bindings::{
     ucc_coll_args, ucc_coll_args_field_UCC_COLL_ARGS_FIELD_FLAGS,
-    ucc_coll_args_field_UCC_COLL_ARGS_FIELD_TAG, ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE,
-    ucc_coll_callback, ucc_coll_id_t, ucc_coll_req_h, ucc_coll_type_t,
-    ucc_coll_type_t_UCC_COLL_TYPE_ALLGATHER, ucc_coll_type_t_UCC_COLL_TYPE_ALLREDUCE,
-    ucc_coll_type_t_UCC_COLL_TYPE_ALLTOALL, ucc_coll_type_t_UCC_COLL_TYPE_ALLTOALLV,
-    ucc_coll_type_t_UCC_COLL_TYPE_BARRIER, ucc_coll_type_t_UCC_COLL_TYPE_BCAST,
-    ucc_coll_type_t_UCC_COLL_TYPE_FANIN, ucc_coll_type_t_UCC_COLL_TYPE_FANOUT,
-    ucc_coll_type_t_UCC_COLL_TYPE_GATHER, ucc_coll_type_t_UCC_COLL_TYPE_GATHERV,
-    ucc_coll_type_t_UCC_COLL_TYPE_REDUCE, ucc_coll_type_t_UCC_COLL_TYPE_REDUCE_SCATTER,
-    ucc_coll_type_t_UCC_COLL_TYPE_SCATTER, ucc_coll_type_t_UCC_COLL_TYPE_SCATTERV,
-    ucc_collective_finalize, ucc_collective_init, ucc_collective_post,
-    ucc_collective_triggered_post, ucc_datatype_t, ucc_dt_type_t_UCC_DATATYPE_PREDEFINED,
-    ucc_dt_type_t_UCC_DATATYPE_SHIFT, ucc_error_type_t_UCC_ERR_TYPE_LOCAL,
-    ucc_memory_type_UCC_MEMORY_TYPE_HOST, ucc_reduction_op_t, ucc_reduction_op_t_UCC_OP_BAND,
-    ucc_reduction_op_t_UCC_OP_BOR, ucc_reduction_op_t_UCC_OP_BXOR, ucc_reduction_op_t_UCC_OP_LAND,
-    ucc_reduction_op_t_UCC_OP_LOR, ucc_reduction_op_t_UCC_OP_LXOR, ucc_reduction_op_t_UCC_OP_MAX,
-    ucc_reduction_op_t_UCC_OP_MIN, ucc_reduction_op_t_UCC_OP_PROD, ucc_reduction_op_t_UCC_OP_SUM,
-    ucc_status_t, ucc_status_t_UCC_INPROGRESS, ucc_status_t_UCC_OK,
+    ucc_coll_args_field_UCC_COLL_ARGS_FIELD_TAG,
+    ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_CONTIG_DST_BUFFER,
+    ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_CONTIG_SRC_BUFFER,
+    ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_COUNT_64BIT,
+    ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_DISPLACEMENTS_64BIT,
+    ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE,
+    ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_PERSISTENT,
+    ucc_coll_args_hints_t_UCC_COLL_ARGS_HINT_OPTIMIZE_LATENCY,
+    ucc_coll_args_hints_t_UCC_COLL_ARGS_HINT_OPTIMIZE_OVERLAP_CPU,
+    ucc_coll_args_hints_t_UCC_COLL_ARGS_HINT_OPTIMIZE_OVERLAP_GPU, ucc_coll_callback,
+    ucc_coll_id_t, ucc_coll_req_h, ucc_coll_type_t, ucc_coll_type_t_UCC_COLL_TYPE_ALLGATHER,
+    ucc_coll_type_t_UCC_COLL_TYPE_ALLREDUCE, ucc_coll_type_t_UCC_COLL_TYPE_ALLTOALL,
+    ucc_coll_type_t_UCC_COLL_TYPE_ALLTOALLV, ucc_coll_type_t_UCC_COLL_TYPE_BARRIER,
+    ucc_coll_type_t_UCC_COLL_TYPE_BCAST, ucc_coll_type_t_UCC_COLL_TYPE_FANIN,
+    ucc_coll_type_t_UCC_COLL_TYPE_FANOUT, ucc_coll_type_t_UCC_COLL_TYPE_GATHER,
+    ucc_coll_type_t_UCC_COLL_TYPE_GATHERV, ucc_coll_type_t_UCC_COLL_TYPE_REDUCE,
+    ucc_coll_type_t_UCC_COLL_TYPE_REDUCE_SCATTER, ucc_coll_type_t_UCC_COLL_TYPE_SCATTER,
+    ucc_coll_type_t_UCC_COLL_TYPE_SCATTERV, ucc_collective_finalize, ucc_collective_init,
+    ucc_collective_post, ucc_collective_triggered_post, ucc_datatype_t,
+    ucc_dt_type_t_UCC_DATATYPE_PREDEFINED, ucc_dt_type_t_UCC_DATATYPE_SHIFT,
+    ucc_error_type_t_UCC_ERR_TYPE_LOCAL, ucc_memory_type_UCC_MEMORY_TYPE_HOST, ucc_reduction_op_t,
+    ucc_reduction_op_t_UCC_OP_BAND, ucc_reduction_op_t_UCC_OP_BOR, ucc_reduction_op_t_UCC_OP_BXOR,
+    ucc_reduction_op_t_UCC_OP_LAND, ucc_reduction_op_t_UCC_OP_LOR, ucc_reduction_op_t_UCC_OP_LXOR,
+    ucc_reduction_op_t_UCC_OP_MAX, ucc_reduction_op_t_UCC_OP_MIN, ucc_reduction_op_t_UCC_OP_PROD,
+    ucc_reduction_op_t_UCC_OP_SUM, ucc_status_t, ucc_status_t_UCC_INPROGRESS, ucc_status_t_UCC_OK,
     ucc_status_t_UCC_OPERATION_INITIALIZED, ucc_team_h,
 };
 use crate::status::{check_status, UccError, UccStatus};
@@ -170,6 +178,34 @@ impl DataType {
     pub(crate) fn ordinal(self) -> ucc_datatype_t {
         self as ucc_datatype_t
     }
+
+    /// The predefined datatype that `raw` encodes, if any.
+    fn from_raw(raw: u32) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|datatype| datatype.as_raw() == ucc_datatype_t::from(raw))
+    }
+
+    const ALL: [Self; 18] = [
+        Self::Int8,
+        Self::Int16,
+        Self::Int32,
+        Self::Int64,
+        Self::Int128,
+        Self::Uint8,
+        Self::Uint16,
+        Self::Uint32,
+        Self::Uint64,
+        Self::Uint128,
+        Self::Float16,
+        Self::Float32,
+        Self::Float64,
+        Self::BFloat16,
+        Self::Float128,
+        Self::Float32Complex,
+        Self::Float64Complex,
+        Self::Float128Complex,
+    ];
 
     /// Size in bytes for this datatype.
     pub fn size_in_bytes(self) -> usize {
@@ -380,12 +416,40 @@ impl<'a> Drop for UccCollectiveRequest<'a> {
 /// Note: The input/output buffer slice must remain alive until the collective
 /// request completes. The lifetime `'a` on the returned `UccCollective<'a>`
 /// ties it to the buffer borrow.
+///
+/// # Counts
+///
+/// Counts are in elements. With `n` ranks, [`Self::init`] requires:
+///
+/// | Collective | `with_count` (source) | `with_dst_count` (default: same) |
+/// |---|---|---|
+/// | Allreduce, Reduce, Broadcast | elements | same as source |
+/// | Allgather, Gather | elements per rank | `n` times the source |
+/// | ReduceScatter, Scatter | `n` times the destination | elements per rank |
+/// | Alltoall | elements for all ranks, a multiple of `n` | same as source |
+/// | Barrier, FanIn, FanOut | ignored | ignored |
+///
+/// Rooted collectives check the counts against each other only on the root.
+/// In-place Allgather, Gather and ReduceScatter take their total from the
+/// destination count, and in-place Scatter from the source count.
+///
+/// `init` returns `ErrInvalidParam`, without calling UCC, if:
+///
+/// * a slice this rank uses is shorter than its count
+/// * the counts break the table above, or the root is outside the team
+/// * a rank other than the root broadcasts from [`Self::with_src`], which is
+///   read-only; use [`Self::with_inplace`]
+/// * the raw datatype is not a predefined one, or a flag needs an argument
+///   the builder cannot set (timeout, memory handles)
+///
+/// It returns `ErrNotSupported` for GatherV, ScatterV and AlltoallV, which
+/// need per-rank counts that the builder cannot express.
 pub struct CollectiveBuilder<'a> {
     coll_type: UccCollectiveType,
-    /// Host buffer pointer for `src.info.buffer` (live until coll completes).
-    src: Option<*mut std::os::raw::c_void>,
-    /// Host buffer pointer for `dst.info.buffer` (live until coll completes).
-    dst: Option<*mut std::os::raw::c_void>,
+    /// Host buffer for `src.info.buffer` (live until coll completes).
+    src: Option<Buffer>,
+    /// Host buffer for `dst.info.buffer` (live until coll completes).
+    dst: Option<Buffer>,
     count: Option<u64>,
     dst_count: Option<u64>,
     datatype: Option<u32>,
@@ -395,6 +459,35 @@ pub struct CollectiveBuilder<'a> {
     flags: u64,
     _bufs: std::marker::PhantomData<&'a mut [u8]>,
 }
+
+#[derive(Clone, Copy)]
+struct Buffer {
+    ptr: *mut std::os::raw::c_void,
+    /// Length in bytes. `None` for a raw pointer, whose caller vouches for it.
+    len: Option<usize>,
+    writable: bool,
+}
+
+impl Buffer {
+    /// Whether the buffer holds `count` elements of `elem_size` bytes.
+    fn holds(&self, count: u64, elem_size: usize) -> bool {
+        let needed = count.checked_mul(elem_size as u64);
+        self.len
+            .is_none_or(|len| needed.is_some_and(|needed| needed <= len as u64))
+    }
+}
+
+/// Flags that need no argument beyond what [`CollectiveBuilder`] sets.
+const SUPPORTED_FLAGS: u64 = (ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE
+    | ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_PERSISTENT
+    | ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_COUNT_64BIT
+    | ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_DISPLACEMENTS_64BIT
+    | ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_CONTIG_SRC_BUFFER
+    | ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_CONTIG_DST_BUFFER
+    | ucc_coll_args_hints_t_UCC_COLL_ARGS_HINT_OPTIMIZE_OVERLAP_CPU
+    | ucc_coll_args_hints_t_UCC_COLL_ARGS_HINT_OPTIMIZE_OVERLAP_GPU
+    | ucc_coll_args_hints_t_UCC_COLL_ARGS_HINT_OPTIMIZE_LATENCY)
+    as u64;
 
 impl<'a> CollectiveBuilder<'a> {
     /// Create a new collective builder with the specified collective type.
@@ -418,7 +511,11 @@ impl<'a> CollectiveBuilder<'a> {
     ///
     /// The memory must remain valid until the collective request is finalized.
     pub fn with_src(mut self, src: &'a [u8]) -> Self {
-        self.src = Some(src.as_ptr() as *mut std::os::raw::c_void);
+        self.src = Some(Buffer {
+            ptr: src.as_ptr() as *mut std::os::raw::c_void,
+            len: Some(src.len()),
+            writable: false,
+        });
         self
     }
 
@@ -426,15 +523,23 @@ impl<'a> CollectiveBuilder<'a> {
     ///
     /// The memory must remain valid until the collective request is finalized.
     pub fn with_dst(mut self, dst: &'a mut [u8]) -> Self {
-        self.dst = Some(dst.as_mut_ptr() as *mut std::os::raw::c_void);
+        self.dst = Some(Buffer {
+            ptr: dst.as_mut_ptr() as *mut std::os::raw::c_void,
+            len: Some(dst.len()),
+            writable: true,
+        });
         self
     }
 
     /// Set both source and destination to the same in-place buffer.
     pub fn with_inplace(mut self, buf: &'a mut [u8]) -> Self {
-        let ptr = buf.as_mut_ptr() as *mut std::os::raw::c_void;
-        self.src = Some(ptr);
-        self.dst = Some(ptr);
+        let buffer = Buffer {
+            ptr: buf.as_mut_ptr() as *mut std::os::raw::c_void,
+            len: Some(buf.len()),
+            writable: true,
+        };
+        self.src = Some(buffer);
+        self.dst = Some(buffer);
         self.flags |= ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE as u64;
         self
     }
@@ -443,9 +548,15 @@ impl<'a> CollectiveBuilder<'a> {
     ///
     /// # Safety
     /// `src` must point to a valid host buffer that remains live until the
-    /// collective request is finalized.
+    /// collective request is finalized. Its length is not checked: it must hold
+    /// the elements given by [`Self::with_count`].
+    /// It must also be writable for a broadcast on a rank other than the root.
     pub unsafe fn with_src_ptr(mut self, src: *mut std::os::raw::c_void) -> Self {
-        self.src = Some(src);
+        self.src = Some(Buffer {
+            ptr: src,
+            len: None,
+            writable: true,
+        });
         self
     }
 
@@ -453,9 +564,14 @@ impl<'a> CollectiveBuilder<'a> {
     ///
     /// # Safety
     /// `dst` must point to a valid host buffer that remains live until the
-    /// collective request is finalized.
+    /// collective request is finalized. Its length is not checked: it must hold
+    /// the elements given by [`Self::with_dst_count`].
     pub unsafe fn with_dst_ptr(mut self, dst: *mut std::os::raw::c_void) -> Self {
-        self.dst = Some(dst);
+        self.dst = Some(Buffer {
+            ptr: dst,
+            len: None,
+            writable: true,
+        });
         self
     }
 
@@ -480,7 +596,8 @@ impl<'a> CollectiveBuilder<'a> {
     /// (advanced use, e.g. a `UCC_PREDEFINED_DT` value obtained from UCC
     /// itself). The value is passed through to
     /// `ucc_coll_args.src/dst.info.datatype` verbatim; use [`Self::with_dtype`]
-    /// unless you hold a pre-encoded UCC handle.
+    /// unless you hold a pre-encoded UCC handle. [`Self::init`] refuses values
+    /// that are not predefined datatypes.
     pub fn with_dtype_raw(mut self, dt: u32) -> Self {
         self.datatype = Some(dt);
         self
@@ -504,21 +621,26 @@ impl<'a> CollectiveBuilder<'a> {
         self
     }
 
-    /// Set collective flags.
+    /// Set collective flags. The in-place flag stays set after
+    /// [`Self::with_inplace`].
     pub fn with_flags(mut self, flags: u64) -> Self {
-        self.flags = flags;
+        let in_place = ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE as u64;
+        self.flags = flags | (self.flags & in_place);
         self
     }
 
     /// Initialize the collective operation (without posting).
     ///
     /// Returns a [`UccCollective<'a>`] that can be posted later via `post()`.
+    /// See [`CollectiveBuilder`] for the arguments it refuses.
     #[must_use = "Result should be checked"]
     pub fn init(self, team: &UccTeam) -> Result<UccCollective<'a>, UccStatus> {
         let mut args = self.build_args()?;
+        self.check_args(team.ep()?, u64::from(team.size()?))?;
         let mut coll_req: ucc_coll_req_h = std::ptr::null_mut();
         let status = unsafe {
-            // SAFETY: args is fully initialized POD; team handle is valid.
+            // SAFETY: args is fully initialized POD, check_args matched its
+            // counts to the buffers, and the team handle is valid.
             ucc_collective_init(&mut args, &mut coll_req, team.handle())
         };
         check_status(status)?;
@@ -546,6 +668,68 @@ impl<'a> CollectiveBuilder<'a> {
         Ok(collective)
     }
 
+    /// Refuse arguments that would let UCC access memory outside the buffers.
+    ///
+    /// UCC's algorithms take the copy size from either count, so the counts
+    /// must agree with each other as well as fit their buffers.
+    fn check_args(&self, rank: u64, team_size: u64) -> Result<(), UccStatus> {
+        use UccCollectiveType::*;
+        const INVALID: UccStatus = UccStatus::Known(UccError::ErrInvalidParam);
+
+        let (Some(src), Some(dst)) = (self.src, self.dst) else {
+            return Err(INVALID);
+        };
+        let elem_size = match self.datatype {
+            None => DataType::Uint8.size_in_bytes(),
+            Some(raw) => DataType::from_raw(raw).ok_or(INVALID)?.size_in_bytes(),
+        };
+        if self.flags & !SUPPORTED_FLAGS != 0 {
+            return Err(INVALID);
+        }
+        let root = self.root.unwrap_or(0);
+        let rooted = matches!(
+            self.coll_type,
+            Broadcast | Reduce | Gather | Scatter | FanIn | FanOut
+        );
+        if rooted && root >= team_size {
+            return Err(INVALID);
+        }
+
+        let is_root = rank == root;
+        let in_place = self.flags & ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE as u64 != 0;
+        let count = self.count.unwrap_or(1);
+        let dst_count = self.dst_count.unwrap_or(count);
+        let is_total = |total: u64, block: u64| block.checked_mul(team_size) == Some(total);
+        let divides = |total: u64| total.is_multiple_of(team_size);
+
+        let (counts_agree, uses_src, uses_dst) = match self.coll_type {
+            Barrier | FanIn | FanOut => return Ok(()),
+            GatherV | ScatterV | AlltoallV => {
+                return Err(UccStatus::Known(UccError::ErrNotSupported));
+            }
+            // UCC receives into the source buffer on every rank but the root.
+            Broadcast => (is_root || src.writable, true, false),
+            Allreduce => (count == dst_count, true, true),
+            Reduce => (!is_root || count == dst_count, true, is_root),
+            Allgather if in_place => (divides(dst_count), true, true),
+            Allgather => (is_total(dst_count, count), true, true),
+            Gather if in_place && is_root => (divides(dst_count), true, true),
+            Gather => (!is_root || is_total(dst_count, count), true, is_root),
+            Scatter if in_place && is_root => (divides(count), true, true),
+            Scatter => (!is_root || is_total(count, dst_count), is_root, true),
+            Alltoall => (count == dst_count && divides(count), true, true),
+            ReduceScatter if in_place => (divides(dst_count), true, true),
+            ReduceScatter => (is_total(count, dst_count), true, true),
+        };
+        let fits = (!uses_src || src.holds(count, elem_size))
+            && (!uses_dst || dst.holds(dst_count, elem_size));
+        if counts_agree && fits {
+            Ok(())
+        } else {
+            Err(INVALID)
+        }
+    }
+
     /// Build the internal `ucc_coll_args` struct from builder state.
     fn build_args(&self) -> Result<ucc_coll_args, UccStatus> {
         let src = self
@@ -560,8 +744,8 @@ impl<'a> CollectiveBuilder<'a> {
         // SAFETY: ucc_coll_args is a POD struct; we initialize all fields explicitly.
         let mut args: ucc_coll_args = unsafe { std::mem::zeroed() };
         args.coll_type = self.coll_type.as_raw();
-        args.src.info.buffer = src;
-        args.dst.info.buffer = dst;
+        args.src.info.buffer = src.ptr;
+        args.dst.info.buffer = dst.ptr;
         args.src.info.count = count;
         args.src.info.datatype = datatype as ucc_datatype_t;
         args.dst.info.count = self.dst_count.unwrap_or(count);
@@ -1043,6 +1227,169 @@ mod tests {
         unsafe {
             assert_eq!(args.dst.info.count, 16);
         }
+    }
+
+    const OK: Result<(), UccStatus> = Ok(());
+    const INVALID: Result<(), UccStatus> = Err(UccStatus::Known(UccError::ErrInvalidParam));
+
+    /// `check_args` on 4 ranks with root 0, for `src_len`/`dst_len` bytes and
+    /// Int32 counts.
+    fn check(
+        ty: UccCollectiveType,
+        rank: u64,
+        (src_len, count): (usize, u64),
+        (dst_len, dst_count): (usize, u64),
+    ) -> Result<(), UccStatus> {
+        CollectiveBuilder::new(ty)
+            .with_src(&vec![0; src_len])
+            .with_dst(&mut vec![0; dst_len])
+            .with_count(count)
+            .with_dst_count(dst_count)
+            .with_dtype(DataType::Int32)
+            .check_args(rank, 4)
+    }
+
+    #[test]
+    fn check_args_wants_exact_buffers_and_matching_counts() {
+        use UccCollectiveType::*;
+        // (type, rank, source count, destination count, uses src, uses dst)
+        for (ty, rank, count, dst_count, uses_src, uses_dst) in [
+            (Allreduce, 0, 8, 8, true, true),
+            (Reduce, 0, 8, 8, true, true),
+            (Reduce, 1, 8, 8, true, false),
+            (Allgather, 1, 2, 8, true, true),
+            (Gather, 0, 2, 8, true, true),
+            (Gather, 1, 2, 8, true, false),
+            (Scatter, 0, 8, 2, true, true),
+            (Scatter, 1, 8, 2, false, true),
+            (Alltoall, 1, 8, 8, true, true),
+            (ReduceScatter, 1, 8, 2, true, true),
+            (Broadcast, 0, 8, 8, true, false),
+        ] {
+            let case = format!("{ty:?} on rank {rank}");
+            let (src, dst) = (4 * count as usize, 4 * dst_count as usize);
+            let run = |s, d| check(ty, rank, (s, count), (d, dst_count));
+            assert_eq!(run(src, dst), OK, "{case}");
+            let expect = |used| if used { INVALID } else { OK };
+            assert_eq!(run(src - 1, dst), expect(uses_src), "{case}: short src");
+            assert_eq!(run(src, dst - 1), expect(uses_dst), "{case}: short dst");
+            // Counts that disagree are refused even when both buffers are big.
+            if uses_src && uses_dst {
+                let more = check(ty, rank, (400, count), (400, dst_count + 4));
+                assert_eq!(more, INVALID, "{case}: dst count");
+                let more = check(ty, rank, (400, count + 4), (400, dst_count));
+                assert_eq!(more, INVALID, "{case}: src count");
+            }
+        }
+        // An alltoall total must split evenly between the 4 ranks.
+        assert_eq!(check(Alltoall, 0, (400, 6), (400, 6)), INVALID);
+    }
+
+    #[test]
+    fn check_args_refuses_counts_that_overflow() {
+        use UccCollectiveType::*;
+        let wraps = u64::MAX / 4 + 1; // times 4 is 0 in u64
+        for ty in [Allreduce, Reduce, Broadcast, Alltoall] {
+            assert_eq!(check(ty, 0, (16, wraps), (16, wraps)), INVALID, "{ty:?}");
+        }
+        // Raw pointers skip the length check, so the total itself must not wrap.
+        let raw = |ty, count, dst_count| {
+            let null = std::ptr::null_mut();
+            // SAFETY: check_args never dereferences the pointers.
+            unsafe {
+                CollectiveBuilder::new(ty)
+                    .with_src_ptr(null)
+                    .with_dst_ptr(null)
+            }
+            .with_count(count)
+            .with_dst_count(dst_count)
+            .check_args(0, 4)
+        };
+        assert_eq!(raw(Allgather, wraps, 0), INVALID);
+        assert_eq!(raw(Gather, wraps, 0), INVALID);
+        assert_eq!(raw(Scatter, 0, wraps), INVALID);
+        assert_eq!(raw(ReduceScatter, 0, wraps), INVALID);
+    }
+
+    #[test]
+    fn check_args_in_place() {
+        use UccCollectiveType::*;
+        let run = |ty, rank, len: usize, count| {
+            CollectiveBuilder::new(ty)
+                .with_inplace(&mut vec![0; len])
+                .with_count(count)
+                .check_args(rank, 4)
+        };
+        for ty in [
+            Allreduce,
+            Reduce,
+            Allgather,
+            Gather,
+            Scatter,
+            Alltoall,
+            ReduceScatter,
+        ] {
+            assert_eq!(run(ty, 0, 8, 8), OK, "{ty:?}");
+            assert_eq!(run(ty, 0, 7, 8), INVALID, "{ty:?}: short");
+        }
+        for ty in [Allgather, Gather, Scatter, Alltoall, ReduceScatter] {
+            assert_eq!(run(ty, 0, 8, 7), INVALID, "{ty:?}: uneven total");
+        }
+        // UCC writes a broadcast into the source on every rank but the root.
+        assert_eq!(run(Broadcast, 1, 8, 8), OK);
+        assert_eq!(run(Broadcast, 1, 7, 8), INVALID);
+        assert_eq!(check(Broadcast, 1, (32, 8), (32, 8)), INVALID);
+    }
+
+    #[test]
+    fn check_args_root_flags_datatype_and_v_types() {
+        use UccCollectiveType::*;
+        let base = |ty| {
+            // SAFETY: check_args never dereferences the pointers.
+            let null = std::ptr::null_mut();
+            unsafe {
+                CollectiveBuilder::new(ty)
+                    .with_src_ptr(null)
+                    .with_dst_ptr(null)
+            }
+        };
+        for ty in [Broadcast, Reduce, Gather, Scatter, FanIn, FanOut] {
+            assert_eq!(base(ty).with_root(4).check_args(0, 4), INVALID, "{ty:?}");
+            // UCC truncates the root to 32 bits.
+            let root = base(ty).with_root(1 << 32).check_args(0, 4);
+            assert_eq!(root, INVALID, "{ty:?}");
+        }
+        for ty in [Barrier, FanIn, FanOut] {
+            assert_eq!(base(ty).with_count(9).check_args(0, 4), OK, "{ty:?}");
+        }
+        for ty in [GatherV, ScatterV, AlltoallV] {
+            let refused = Err(UccStatus::Known(UccError::ErrNotSupported));
+            assert_eq!(base(ty).check_args(0, 4), refused, "{ty:?}");
+        }
+        // Timeout, memory handles and unknown bits.
+        for bit in [6, 7, 8, 9, 10, 63] {
+            let flags = base(Allreduce).with_flags(1 << bit).check_args(0, 4);
+            assert_eq!(flags, INVALID, "flag bit {bit}");
+        }
+        assert_eq!(base(Allreduce).with_flags(2).check_args(0, 4), OK);
+        for raw in [1, 5, 18 << 3, u32::MAX] {
+            let dtype = base(Allreduce).with_dtype_raw(raw).check_args(0, 4);
+            assert_eq!(dtype, INVALID, "datatype {raw}");
+        }
+        // Raw pointers carry no length, so only the counts are checked.
+        assert_eq!(base(Allreduce).with_count(1 << 40).check_args(0, 4), OK);
+        assert_eq!(CollectiveBuilder::new(Barrier).check_args(0, 4), INVALID);
+    }
+
+    #[test]
+    fn with_flags_keeps_the_in_place_flag() {
+        let in_place = ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE as u64;
+        let mut buf = [0; 4];
+        let builder = CollectiveBuilder::new(UccCollectiveType::Allreduce);
+        assert_eq!(builder.with_flags(2).flags, 2);
+        let builder = CollectiveBuilder::new(UccCollectiveType::Allreduce);
+        let builder = builder.with_inplace(&mut buf).with_flags(2);
+        assert_eq!(builder.flags, in_place | 2);
     }
 
     #[test]

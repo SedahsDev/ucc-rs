@@ -243,17 +243,7 @@ fn run_rank(rank: usize, size: usize, dir: PathBuf) {
         }
     }
 
-    let mut buf = bytes(&[me]);
-    let request = CollectiveBuilder::new(UccCollectiveType::Allreduce)
-        .with_inplace(&mut buf)
-        .with_count(1)
-        .with_dtype(int)
-        .with_reduction_op(UccReductionOp::Max)
-        .init_and_post(&team)
-        .unwrap();
-    poll(&ctx, || request.test());
-    drop(request);
-    assert_eq!(ints(&buf), [n - 1]);
+    builder_collectives(&ctx, &team, me, n);
 
     // Undersized buffers and bad roots are refused before UCC sees them, on
     // this rank as root so that no other rank has to take part.
@@ -280,4 +270,100 @@ fn run_rank(rank: usize, size: usize, dir: PathBuf) {
 
     // The refusals left the team in step across ranks.
     wait(&ctx, team.barrier());
+}
+
+/// The builder accepts each count layout it documents, and UCC then moves the
+/// right data with buffers of exactly that size.
+fn builder_collectives(ctx: &UccContext, team: &UccTeam, me: i32, n: i32) {
+    let root = n - 1;
+    let is_root = me == root;
+    let size = n as u64;
+    let rank_sum = n * (n - 1) / 2;
+    let ranks: Vec<i32> = (0..n).collect();
+    let row = bytes(&ranks.iter().map(|to| 10 * me + to).collect::<Vec<_>>());
+    let on_root = |len: usize| vec![0; if is_root { len } else { 0 }];
+    let new = |ty| {
+        CollectiveBuilder::new(ty)
+            .with_dtype(DataType::Int32)
+            .with_reduction_op(UccReductionOp::Sum)
+            .with_root(root as u64)
+    };
+    let run = |builder: CollectiveBuilder<'_>| {
+        let request = builder.init_and_post(team).unwrap();
+        poll(ctx, || request.test());
+    };
+
+    let mut buf = bytes(&[me]);
+    let max = new(UccCollectiveType::Allreduce).with_reduction_op(UccReductionOp::Max);
+    run(max.with_inplace(&mut buf).with_count(1));
+    assert_eq!(ints(&buf), [root]);
+
+    let mut buf = bytes(&[if is_root { 55 } else { 0 }]);
+    run(new(UccCollectiveType::Broadcast)
+        .with_inplace(&mut buf)
+        .with_count(1));
+    assert_eq!(ints(&buf), [55]);
+
+    let (send, mut recv) = (bytes(&[me]), vec![0; 4 * n as usize]);
+    run(new(UccCollectiveType::Allgather)
+        .with_src(&send)
+        .with_dst(&mut recv)
+        .with_count(1)
+        .with_dst_count(size));
+    assert_eq!(ints(&recv), ranks);
+
+    let own_block: Vec<i32> = ranks
+        .iter()
+        .map(|r| if *r == me { me } else { 0 })
+        .collect();
+    let mut buf = bytes(&own_block);
+    run(new(UccCollectiveType::Allgather)
+        .with_inplace(&mut buf)
+        .with_count(size));
+    assert_eq!(ints(&buf), ranks);
+
+    let mut recv = on_root(4 * n as usize);
+    run(new(UccCollectiveType::Gather)
+        .with_src(&send)
+        .with_dst(&mut recv)
+        .with_count(1)
+        .with_dst_count(size));
+    if is_root {
+        assert_eq!(ints(&recv), ranks);
+    }
+
+    let mut recv = on_root(4);
+    run(new(UccCollectiveType::Reduce)
+        .with_src(&send)
+        .with_dst(&mut recv)
+        .with_count(1));
+    if is_root {
+        assert_eq!(ints(&recv), [rank_sum]);
+    }
+
+    let mut recv = vec![0; row.len()];
+    run(new(UccCollectiveType::Alltoall)
+        .with_src(&row)
+        .with_dst(&mut recv)
+        .with_count(size));
+    let column: Vec<i32> = ranks.iter().map(|from| 10 * from + me).collect();
+    assert_eq!(ints(&recv), column);
+
+    let mut recv = vec![0; 4];
+    run(new(UccCollectiveType::ReduceScatter)
+        .with_src(&row)
+        .with_dst(&mut recv)
+        .with_count(size)
+        .with_dst_count(1));
+    assert_eq!(ints(&recv), [10 * rank_sum + n * me]);
+
+    // `init` applies the checks before UCC runs.
+    let refused = new(UccCollectiveType::Allreduce)
+        .with_inplace(&mut buf)
+        .with_count(size + 1)
+        .init(team);
+    assert!(matches!(
+        refused.err(),
+        Some(UccStatus::Known(UccError::ErrInvalidParam))
+    ));
 }
