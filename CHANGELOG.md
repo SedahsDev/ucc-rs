@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Breaking Changes
+- `UccCollective::finalize` and `UccCollectiveRequest::finalize` take `self`, so a finalized collective can no longer be used. Before, any call after `finalize()` except `is_valid()`, `coll_type()` or another `finalize()` dereferenced a null pointer from safe code. `is_valid()` is removed, because it would always be true. To migrate, drop the `mut` from the binding.
 - `UccContextType` is the native enum replacing `ucc_context_type_t` in `UccContextParams::with_type()` and `UccContextAttrs::context_type()` (#36).
 - `UccContextParams` no longer exposes `inner_mut()`; use typed setters instead. `with_oob()` takes the native `UccOobColl` wrapper instead of raw `ucc_context_oob_coll_t` (#36).
 - `UccContextAttrs` exposes native attribute values through typed getters, including `context_type()` (#36).
