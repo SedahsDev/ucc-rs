@@ -42,7 +42,7 @@
 - Add edge-case tests for allgather_counts: `allgather_counts_zero_send_elems` and `allgather_counts_single_rank` (#49)
 
 ### Fixes
-- `UccTeam`'s collective methods and `CollectiveBuilder::init_and_post` work. They called UCC's `ucc_collective_init_and_post`, which always returns `UCC_ERR_NOT_IMPLEMENTED`; they now initialize and then post. A request whose post fails is finalized.
+- `UccTeam`'s collective methods and `CollectiveBuilder::init_and_post` no longer fail on every call. They called UCC's `ucc_collective_init_and_post`, which always returns `UCC_ERR_NOT_IMPLEMENTED`; they now initialize and then post. `UccTeam::scatter` still returns `ErrNotSupported` for host buffers, because UCC 1.9.0 has no scatter algorithm for them.
 - `UccTeam::{reduce, gather, scatter, alltoall}` return `ErrInvalidParam` for a buffer that is too small, instead of letting UCC write or read past it. `bcast`, `reduce`, `gather` and `scatter` do the same for a root outside the team, and `alltoall` for a count that is not a multiple of the team size.
 - `UccTeam::gather` and `UccTeam::scatter` pass UCC the total element count on the root side, not the per-rank count.
 - `build.rs` no longer runs bindgen on a normal build and can never write into `src/`: the committed `src/bindings.rs` (UCC 1.9.0) is the default compile path, copied into `OUT_DIR` (#26)

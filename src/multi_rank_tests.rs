@@ -146,10 +146,9 @@ fn bytes(values: &[i32]) -> Vec<u8> {
 }
 
 fn ints(bytes: &[u8]) -> Vec<i32> {
-    bytes
-        .chunks_exact(4)
-        .map(|b| i32::from_ne_bytes(b.try_into().unwrap()))
-        .collect()
+    let (values, rest) = bytes.as_chunks::<4>();
+    assert!(rest.is_empty());
+    values.iter().map(|v| i32::from_ne_bytes(*v)).collect()
 }
 
 fn poll(ctx: &UccContext, test: impl Fn() -> Result<bool, UccStatus>) {

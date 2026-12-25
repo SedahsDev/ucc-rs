@@ -780,8 +780,8 @@ impl UccTeam {
     ///
     /// On the root, `sendbuf` must hold `recvbuf.len()` bytes for every rank,
     /// in rank order. Other ranks may pass an empty `sendbuf`. UCC 1.9.0's
-    /// host transports have no scatter algorithm, so this returns
-    /// `UccError::ErrNotSupported` there.
+    /// host transports have no scatter algorithm, so any non-empty scatter
+    /// returns `UccError::ErrNotSupported` there.
     ///
     /// Note: the buffer slices must outlive the returned
     /// `UccCollectiveRequest<'a>` — the `'a` lifetime enforces this.

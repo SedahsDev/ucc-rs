@@ -274,7 +274,8 @@ impl<'a> UccCollectiveRequest<'a> {
 
     /// Initialize `args` on `team` and post the operation.
     ///
-    /// A failed post still finalizes the request, through `Drop`.
+    /// If the post fails, `Drop` finalizes the request, or leaks it if UCC
+    /// already marked it in progress.
     ///
     /// # Safety
     /// `args` must be fully initialized, `team` must be a valid team handle,
