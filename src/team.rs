@@ -184,6 +184,9 @@ impl UccTeam {
     ///
     /// For a root team, the context array contains a single context handle.
     #[must_use = "Result should be checked"]
+    #[allow(clippy::arc_with_non_send_sync)]
+    // Arc is only the refcount here; the handles stay !Send/!Sync (raw C
+    // pointers) and Send/Sync is gated on issue #70 (typestate follow-up).
     pub fn with_params(ctx: UccContext, team_params: UccTeamParams) -> Result<Self, UccStatus> {
         let mut team: ucc_team_h = std::ptr::null_mut();
         let ctx_handle = ctx.handle();
@@ -974,7 +977,7 @@ fn allgather_counts(send_elems: u64, team_size: u32) -> Option<(u64, u64)> {
 /// Drop is best-effort. For guaranteed teardown, call `destroy()` explicitly.
 impl Drop for UccTeam {
     fn drop(&mut self) {
-        // Rc ensures ucc_team_destroy is called exactly once — when the last
+        // Arc ensures ucc_team_destroy is called exactly once — when the last
         // UccTeam clone is dropped.
         let handle = std::sync::Arc::get_mut(&mut self.inner)
             .map(|inner| std::mem::replace(&mut inner.handle, std::ptr::null_mut()))

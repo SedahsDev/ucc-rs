@@ -207,6 +207,9 @@ impl UccLib {
 
     /// Initialize the UCC library with custom parameters.
     #[must_use = "Result should be checked"]
+    #[allow(clippy::arc_with_non_send_sync)]
+    // Arc is only the refcount here; the handles stay !Send/!Sync (raw C
+    // pointers) and Send/Sync is gated on issue #70 (typestate follow-up).
     pub fn with_params(lib_params: UccLibParams) -> Result<Self, UccStatus> {
         // Must create a config handle before initializing the library.
         // ucc_init_version dereferences the config pointer internally,

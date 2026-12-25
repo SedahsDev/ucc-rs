@@ -181,6 +181,9 @@ impl UccContext {
 
     /// Create a new context with custom parameters.
     #[must_use = "Result should be checked"]
+    #[allow(clippy::arc_with_non_send_sync)]
+    // Arc is only the refcount here; the handles stay !Send/!Sync (raw C
+    // pointers) and Send/Sync is gated on issue #70 (typestate follow-up).
     pub fn with_params(lib: UccLib, ctx_params: UccContextParams) -> Result<Self, UccStatus> {
         // Must create a context config before creating the context.
         // ucc_context_create dereferences the config pointer internally,
@@ -262,7 +265,7 @@ impl UccContext {
 /// ucc_context_destroy is single-shot; no INPROGRESS loop required.
 impl Drop for UccContext {
     fn drop(&mut self) {
-        // Rc ensures ucc_context_destroy is called exactly once — when the last
+        // Arc ensures ucc_context_destroy is called exactly once — when the last
         // UccContext clone is dropped.
         let handle = std::sync::Arc::get_mut(&mut self.inner)
             .map(|inner| std::mem::replace(&mut inner.handle, std::ptr::null_mut()))

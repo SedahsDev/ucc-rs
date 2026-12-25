@@ -9,7 +9,7 @@
 
 ## Executive Summary
 
-ucc-rs provides safe Rust wrappers around the UCC C API for collective communication operations (allreduce, broadcast, allgather, reduce, barrier, etc.). The project follows the same architectural patterns as ucx-rs and pmix-rs: two-tier status system, RAII resource management, builder patterns, and Rc-backed shared ownership. The code is well-documented and demonstrates deep understanding of both the UCC API and Rust safety guarantees.
+ucc-rs provides safe Rust wrappers around the UCC C API for collective communication operations (allreduce, broadcast, allgather, reduce, barrier, etc.). The project follows the same architectural patterns as ucx-rs and pmix-rs: two-tier status system, RAII resource management, builder patterns, and Arc-backed shared ownership. The code is well-documented and demonstrates deep understanding of both the UCC API and Rust safety guarantees.
 
 **Overall Quality:** Very Good (8.5/10) — the most mature of the three remaining projects. Excellent status/error handling, thorough tests, and clean API design. Minor issues around build system portability and some code duplication.
 
@@ -33,7 +33,7 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 
 ### Strengths
 
-1. **Consistent patterns across modules** — Every resource follows the same RAII + Rc-clone pattern. This consistency makes the API predictable and easy to learn.
+1. **Consistent patterns across modules** — Every resource follows the same RAII + Arc-clone pattern. This consistency makes the API predictable and easy to learn.
 2. **Comprehensive status system** — `status.rs` is the best-implemented module: exhaustive `UccError` enum, `UccStatus` supertype with `Unknown` variant, `check_status` helper, `From` impls, `Display`, `Error` trait, and 20+ unit tests. This is a model for error handling in FFI bindings.
 3. **Rich test coverage** — `context.rs` has 12+ integration tests covering create, drop, clone, config read/modify, attribute queries, and progress. `status.rs` has 20+ unit tests. `memory.rs` has 4 integration tests.
 4. **Builder pattern for collectives** — `CollectiveBuilder` provides ergonomic, chainable API for constructing collective operations.
@@ -43,7 +43,7 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 ### Concerns
 
 1. **`team.rs` is monolithic** — At 1003 lines, `team.rs` is the largest single file. The collective convenience methods (`allreduce`, `barrier`, `allgather`, `bcast`, `reduce`) could be split into a separate `team_collective.rs` module for better organization.
-2. **`Rc` not `Arc`** — Same concern as ucx-rs. UCC handles are documented as thread-local, but multi-threaded use cases may need `Arc`. Consider a feature flag.
+2. **`Arc` (not `Rc`) for shared handles — with Send/Sync still gated** — UCC thread mode is a library-wide property (SINGLE/FUNNELED/MULTIPLE), not a per-handle "thread-local" rule. Shared handles now use Arc (issue #70). Blanket `Send + Sync` is intentionally NOT added: `Arc<T>` is `Send` only when `T: Send + Sync`, and `Sync` on `UccTeam` would assert concurrent use is safe, which UCC forbids (no concurrent collectives on one team). A Multi-mode typestate is the follow-up (issue #70).
 3. **`CollectiveBuilder` stores addresses as `usize`** — The builder stores buffer addresses as `Option<usize>` instead of holding references to `UccMemHandle`. This bypasses the borrow checker — if the `UccMemHandle` is dropped before the collective executes, the builder holds a dangling pointer. Consider storing `*const u8` with explicit lifetime documentation, or requiring the builder to hold strong references to the memory handles.
 
 ---
