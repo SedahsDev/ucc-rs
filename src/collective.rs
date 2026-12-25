@@ -423,7 +423,8 @@ impl<'a> Drop for UccCollectiveRequest<'a> {
 ///
 /// | Collective | `with_count` (source) | `with_dst_count` (default: same) |
 /// |---|---|---|
-/// | Allreduce, Reduce, Broadcast | elements | same as source |
+/// | Allreduce, Reduce | elements | same as source |
+/// | Broadcast | elements | ignored |
 /// | Allgather, Gather | elements per rank | `n` times the source |
 /// | ReduceScatter, Scatter | `n` times the destination | elements per rank |
 /// | Alltoall | elements for all ranks, a multiple of `n` | same as source |
@@ -650,7 +651,6 @@ impl<'a> CollectiveBuilder<'a> {
         Ok(UccCollective {
             request: coll_req,
             coll_type: self.coll_type,
-            completed: std::cell::Cell::new(false),
             _team: team.clone(),
             _phantom: std::marker::PhantomData,
         })
@@ -783,14 +783,13 @@ impl<'a> CollectiveBuilder<'a> {
 /// An initialized collective operation ready to be posted.
 ///
 /// Holds the collective request handle until the operation completes.
-/// Use [`Self::test`] to record completion. Dropping a collective whose
-/// completion was not recorded by `test()` leaks its UCC request rather than
-/// finalizing it while in flight (UB).
+/// Dropping a collective that is still running leaks its UCC request, because
+/// UCC cannot finalize it. A collective built with the persistent flag can be
+/// posted again once it has completed.
 #[must_use = "Collective operations should be posted and waited on"]
 pub struct UccCollective<'a> {
     request: ucc_coll_req_h,
     coll_type: UccCollectiveType,
-    completed: std::cell::Cell<bool>,
     _team: UccTeam,
     _phantom: std::marker::PhantomData<&'a mut [u8]>,
 }
@@ -902,7 +901,7 @@ impl<'a> UccCollective<'a> {
         self.request
     }
 
-    /// Test whether this collective has completed and track completion for drop.
+    /// Test whether this collective has completed.
     ///
     /// Polls the request via the `ucc_collective_test()` wrapper (a
     /// `static inline` accessor in the UCC header, reproduced in this module).
@@ -913,10 +912,7 @@ impl<'a> UccCollective<'a> {
             ucc_collective_test(self.request)
         };
         match status {
-            ucc_status_t_UCC_OK => {
-                self.completed.set(true);
-                Ok(true)
-            }
+            ucc_status_t_UCC_OK => Ok(true),
             ucc_status_t_UCC_INPROGRESS | ucc_status_t_UCC_OPERATION_INITIALIZED => Ok(false),
             s if s < 0 => Err(UccStatus::from_raw(s)),
             s => Err(UccStatus::Unknown(s)),
@@ -934,11 +930,11 @@ impl<'a> Drop for UccCollective<'a> {
         if self.request.is_null() {
             return;
         }
-        // See UccCollectiveRequest::drop: terminal (completed or errored)
-        // requests are finalized; a still-running one is leaked because
-        // finalizing mid-flight would free state the TL transports use.
+        // Only the current status counts: a persistent request can be running
+        // again after it completed once. UCC refuses to finalize a running
+        // request, so it is leaked.
         let running = self.raw_status() == ucc_status_t_UCC_INPROGRESS;
-        if self.completed.get() || !running {
+        if !running {
             let request = mem::replace(&mut self.request, std::ptr::null_mut());
             let _ = unsafe { ucc_collective_finalize(request) };
         } else {

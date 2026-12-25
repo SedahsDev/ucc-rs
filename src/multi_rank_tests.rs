@@ -357,6 +357,23 @@ fn builder_collectives(ctx: &UccContext, team: &UccTeam, me: i32, n: i32) {
         .with_dst_count(1));
     assert_eq!(ints(&recv), [10 * rank_sum + n * me]);
 
+    // A persistent collective runs again on each post.
+    let persistent = crate::bindings::ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_PERSISTENT;
+    let mut recv = vec![0; 4];
+    let request = new(UccCollectiveType::Allreduce)
+        .with_src(&send)
+        .with_dst(&mut recv)
+        .with_count(1)
+        .with_flags(persistent as u64)
+        .init(team)
+        .unwrap();
+    for _ in 0..3 {
+        request.post().unwrap();
+        poll(ctx, || request.test());
+    }
+    drop(request);
+    assert_eq!(ints(&recv), [rank_sum]);
+
     // `init` applies the checks before UCC runs.
     let refused = new(UccCollectiveType::Allreduce)
         .with_inplace(&mut buf)
