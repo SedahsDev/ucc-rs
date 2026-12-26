@@ -60,8 +60,7 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 
 ### Concerns
 
-1. **`with_oob` takes raw C callbacks** — `UccOobColl` holds C function pointers and a raw `coll_info` pointer, but the setters are safe functions. Consider a safe wrapper that takes `Box<dyn Fn>` and manages the C callback lifecycle.
-2. **`ReductionOp` alias** — `pub type ReductionOp = UccReductionOp` is for backward compatibility with osu-rs. Consider deprecating the alias and using `UccReductionOp` directly for consistency.
+1. **`ReductionOp` alias** — `pub type ReductionOp = UccReductionOp` is for backward compatibility with osu-rs. Consider deprecating the alias and using `UccReductionOp` directly for consistency.
 
 ---
 
@@ -94,7 +93,6 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 ### Concerns
 
 1. **`from_parent` delegates to `with_params`** — The `UccTeam::from_parent` method ignores the parent team and delegates to `with_params`. The comment explains this is due to UCC 1.9.x limitations, but the API is misleading. Consider renaming to `new_from_context` or documenting that parent hierarchy is not yet supported.
-2. **`UccContextParams` default sets OOB callbacks to `None`** — The default params set `oob.allgather = None`, etc. If UCC requires OOB callbacks for multi-process teams, the default will fail silently. Consider documenting this requirement.
 
 ---
 
@@ -159,6 +157,5 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 ## Open Recommendations
 
 1. **Test triggered collectives** — Cover `event_engine.rs` and `UccCollective::triggered_post`
-2. **Provide a safe OOB wrapper** — Replace the raw callbacks taken by `with_oob`
-3. **Split `team.rs`** — Separate collective convenience methods into `team_collective.rs`
-4. **Consider `pkg-config` integration** — For automatic UCC discovery
+2. **Split `team.rs`** — Separate collective convenience methods into `team_collective.rs`
+3. **Consider `pkg-config` integration** — For automatic UCC discovery

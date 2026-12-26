@@ -9,13 +9,14 @@ use crate::collective::{
 use crate::context::{UccContext, UccContextParams, UccContextType};
 use crate::lib_init::UccLib;
 use crate::status::{UccError, UccStatus};
-use crate::team::{UccOobColl, UccTeam, UccTeamParams};
+use crate::team::{UccTeam, UccTeamParams};
 use crate::typestate::{UccLibMulti, UccTeamMulti};
-use std::cell::Cell;
-use std::ffi::c_void;
+use std::future::{poll_fn, ready};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Barrier, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 const RANK: &str = "UCC_RS_TEST_RANK";
@@ -96,12 +97,12 @@ fn launch(size: usize, test: &str) {
     }
 }
 
-/// Blocking file-based allgather. UCC calls it in the same order on every rank.
+/// File-based allgather. UCC calls it in the same order on every rank.
 struct Oob {
     dir: PathBuf,
     rank: usize,
     size: usize,
-    round: Cell<usize>,
+    round: AtomicUsize,
 }
 
 impl Oob {
@@ -109,26 +110,63 @@ impl Oob {
         self.dir.join(format!("{round}.{rank}"))
     }
 
-    fn allgather(&self, send: &[u8], recv: &mut [u8]) -> std::io::Result<()> {
-        let round = self.round.replace(self.round.get() + 1);
+    /// Publish `send`, and return the files to read.
+    fn start(&self, send: &[u8]) -> std::io::Result<Vec<PathBuf>> {
+        let round = self.round.fetch_add(1, Ordering::Relaxed);
         let partial = self.dir.join(format!("{round}.{}.tmp", self.rank));
         std::fs::write(&partial, send)?;
         std::fs::rename(&partial, self.path(round, self.rank))?;
-        for (rank, block) in recv.chunks_exact_mut(send.len()).enumerate() {
-            block.copy_from_slice(&read_when_ready(&self.path(round, rank))?);
-        }
-        Ok(())
+        Ok((0..self.size).map(|rank| self.path(round, rank)).collect())
     }
 
-    fn descriptor(&self) -> UccOobColl {
-        UccOobColl {
-            allgather: Some(oob_allgather),
-            req_test: Some(oob_done),
-            req_free: Some(oob_done),
-            coll_info: self as *const Self as *mut c_void,
-            n_oob_eps: self.size,
-            oob_ep: self.rank,
+    fn allgather(&self, send: &[u8]) -> std::io::Result<Vec<u8>> {
+        let mut all = vec![];
+        for path in self.start(send)? {
+            all.extend(read_when_ready(&path)?);
         }
+        Ok(all)
+    }
+
+    fn new(dir: PathBuf, rank: usize, size: usize) -> Arc<Self> {
+        Arc::new(Self {
+            dir,
+            rank,
+            size,
+            round: AtomicUsize::new(0),
+        })
+    }
+
+    /// Params that exchange with a blocking allgather.
+    fn team_params(self: &Arc<Self>) -> UccTeamParams {
+        let (oob, failed) = (self.clone(), UccStatus::Known(UccError::ErrNoMessage));
+        let mut params = UccTeamParams::default();
+        // SAFETY: every rank uses the same directory and its own rank.
+        unsafe {
+            params.with_oob(self.rank as u32, self.size as u32, move |send| {
+                ready(oob.allgather(send).map_err(|_| failed))
+            })
+        };
+        params
+    }
+
+    /// Context params that exchange with a non-blocking allgather.
+    fn context_params(self: &Arc<Self>) -> UccContextParams {
+        let oob = self.clone();
+        let mut params = UccContextParams::default();
+        // SAFETY: as in `team_params`.
+        unsafe {
+            params.with_oob(self.rank as u32, self.size as u32, move |send| {
+                let files = oob.start(send).unwrap();
+                poll_fn(move |_| {
+                    if !files.iter().all(|file| file.exists()) {
+                        return Poll::Pending;
+                    }
+                    let read = |file| std::fs::read(file).unwrap();
+                    Poll::Ready(Ok(files.iter().flat_map(read).collect()))
+                })
+            })
+        };
+        params
     }
 }
 
@@ -141,30 +179,6 @@ fn read_when_ready(path: &Path) -> std::io::Result<Vec<u8>> {
         std::thread::sleep(Duration::from_millis(1));
     }
     std::fs::read(path)
-}
-
-unsafe extern "C" fn oob_allgather(
-    send: *mut c_void,
-    recv: *mut c_void,
-    len: usize,
-    info: *mut c_void,
-    request: *mut *mut c_void,
-) -> i32 {
-    let oob = &*(info as *const Oob);
-    *request = info;
-    if len == 0 {
-        return 0;
-    }
-    let send = std::slice::from_raw_parts(send as *const u8, len);
-    let recv = std::slice::from_raw_parts_mut(recv as *mut u8, len * oob.size);
-    match oob.allgather(send, recv) {
-        Ok(()) => 0,
-        Err(_) => crate::bindings::ucc_status_t_UCC_ERR_NO_MESSAGE,
-    }
-}
-
-unsafe extern "C" fn oob_done(_request: *mut c_void) -> i32 {
-    0
 }
 
 fn bytes(values: &[i32]) -> Vec<u8> {
@@ -196,21 +210,9 @@ fn refused(collective: Result<UccCollective, UccStatus>) -> bool {
 }
 
 fn run_rank(rank: usize, size: usize, dir: PathBuf) {
-    let oob = Oob {
-        dir,
-        rank,
-        size,
-        round: Cell::new(0),
-    };
+    let oob = Oob::new(dir, rank, size);
     let ctx = UccContext::new(UccLib::init().unwrap()).unwrap();
-    let new_team = || {
-        let mut params = UccTeamParams::default();
-        params.with_team_size(size as u64).with_ep(rank as u64);
-        if size > 1 {
-            params.with_oob(oob.descriptor());
-        }
-        UccTeam::with_params(ctx.clone(), params).unwrap()
-    };
+    let new_team = || UccTeam::with_params(ctx.clone(), oob.team_params()).unwrap();
     let team = new_team();
     assert_eq!(team.size().unwrap() as usize, size);
     assert_eq!(team.ep().unwrap() as usize, rank);
@@ -296,6 +298,37 @@ fn run_rank(rank: usize, size: usize, dir: PathBuf) {
     if size > 1 {
         abandoned_collectives(&ctx, new_team, &oob);
     }
+    context_with_an_exchange(&oob);
+}
+
+/// UCC keeps the exchange function of a context, and calls it one last time
+/// while it destroys the context.
+fn context_with_an_exchange(oob: &Arc<Oob>) {
+    let owners = Arc::strong_count(oob);
+    let lib = UccLib::init().unwrap();
+    let ctx = UccContext::with_params(lib, oob.context_params()).unwrap();
+    if oob.size > 1 {
+        // The team needs its own exchange function.
+        let mut params = UccTeamParams::default();
+        params.with_team_size(oob.size as u64);
+        params.with_ep(oob.rank as u64);
+        let team = UccTeam::with_params(ctx.clone(), params);
+        let refused = UccStatus::Known(UccError::ErrInvalidParam);
+        assert_eq!(team.err(), Some(refused));
+    }
+    let team = UccTeam::with_params(ctx.clone(), oob.team_params()).unwrap();
+    assert_eq!(Arc::strong_count(oob), owners + 2);
+    let ranks = bytes(&[oob.rank as i32]);
+    let sum = team.allreduce(ranks, DataType::Int32, UccReductionOp::Sum);
+    let size = oob.size as i32;
+    assert_eq!(ints(&wait(&ctx, sum).dst), [size * (size - 1) / 2]);
+    assert_eq!(team.destroy(), Ok(()));
+
+    let round = oob.round.load(Ordering::Relaxed);
+    assert_eq!(ctx.destroy(), Ok(()));
+    let exchanged = oob.round.load(Ordering::Relaxed) > round;
+    assert_eq!(exchanged, oob.size > 1, "UCC exchanges during destroy");
+    assert_eq!(Arc::strong_count(oob), owners);
 }
 
 /// Every rank but the root abandons a broadcast before the root posts it. UCC
@@ -304,8 +337,7 @@ fn abandoned_collectives(ctx: &UccContext, new_team: impl Fn() -> UccTeam, oob: 
     const LEN: usize = 64;
     let is_root = oob.rank == 0;
     let line_up = || {
-        let mut all = vec![0; oob.size];
-        oob.allgather(&[0], &mut all).unwrap();
+        oob.allgather(&[0]).unwrap();
     };
     let in_progress = UccStatus::Known(UccError::InProgress);
     let abandon: [fn(UccCollective) -> Option<UccStatus>; 3] = [
@@ -462,21 +494,14 @@ fn builder_collectives(ctx: &UccContext, team: &UccTeam, me: i32, n: i32) {
 fn run_threaded_rank(rank: usize, size: usize, dir: PathBuf) {
     const ROUNDS: i32 = 200;
     let lib = UccLibMulti::init_multi().unwrap();
-    let oob = Oob {
-        dir,
-        rank,
-        size,
-        round: Cell::new(0),
-    };
+    let oob = Oob::new(dir, rank, size);
     let new_team = || {
         let mut shared = UccContextParams::default();
         shared.with_type(UccContextType::Shared);
-        let mut params = UccTeamParams::default();
-        params.with_team_size(size as u64).with_ep(rank as u64);
-        if size > 1 {
-            params.with_oob(oob.descriptor());
-        }
-        lib.context(shared).unwrap().team(params).unwrap()
+        lib.context(shared)
+            .unwrap()
+            .team(oob.team_params())
+            .unwrap()
     };
     let (me, n) = (rank as i32, size as i32);
     let rank_sum = n * (n - 1) / 2;
