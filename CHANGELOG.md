@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Breaking Changes
+- `CollectiveBuilder::with_flags` no longer takes the in-place flag; use `with_inplace`. Setting a separate source or destination after `with_inplace` ends the in-place use.
 - The `event_engine` module and `UccCollective::triggered_post` are removed. They could not work: nothing public created the event that `triggered_post` needs. On the CPU engine, UCC 1.9.0 also starts a triggered collective at once, even if the event never arrives.
 - `UccLib::finalize`, `UccTeam::destroy`, `UccLibMulti::finalize`, `UccContextMulti::destroy` and `UccTeamMulti::destroy` take `self`, so a released handle can no longer be used. Before, using a `UccLib` or `UccTeam` after releasing it, for example with `UccContext::new(lib)` or `team.size()`, crashed from safe code. `UccContextMulti::destroy` now returns UCC's status. `UccTeamMulti::destroy` returns UCC's status instead of always `ErrTimedOut`.
 - `UccTeam::destroy` returns `ErrInvalidParam` if other clones of the team exist, as `UccLib::finalize` does. It used to return `Ok(())` without destroying the team.
