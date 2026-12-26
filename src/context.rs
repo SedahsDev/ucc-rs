@@ -11,8 +11,9 @@ use crate::bindings::{
     ucc_context_params_field_UCC_CONTEXT_PARAM_FIELD_TYPE, ucc_context_progress,
 };
 use crate::lib_init::{UccLib, UccSyncType};
+use crate::oob::Oob;
 use crate::status::{check_status, UccError, UccStatus};
-use crate::team::UccOobColl;
+use std::future::Future;
 
 /// Native Rust wrapper for ucc_context_type_t
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -145,6 +146,8 @@ impl Drop for UccContextConfig {
 /// See `docs/TYPESTATE.md`.
 struct UccContextInner {
     handle: ucc_context_h,
+    /// UCC calls it even while it destroys the context.
+    _oob: Option<Oob>,
     _lib: UccLib,
 }
 
@@ -202,13 +205,14 @@ impl UccContext {
         // Must create a context config before creating the context.
         // ucc_context_create dereferences the config pointer internally,
         // so passing NULL causes a segfault.
+        let UccContextParams(params, oob) = ctx_params;
         let config = UccContextConfig::read(&lib)?;
         let lib_handle = lib.handle();
         let mut context: ucc_context_h = std::ptr::null_mut();
         let status = unsafe {
-            // Safety: lib_handle and config.handle() are valid; &ctx_params.0 is a valid
+            // Safety: lib_handle and config.handle() are valid; &params is a valid
             // reference; &mut context is a valid output pointer.
-            ucc_context_create(lib_handle, &ctx_params.0, config.handle(), &mut context)
+            ucc_context_create(lib_handle, &params, config.handle(), &mut context)
         };
         check_status(status)?;
         if context.is_null() {
@@ -218,6 +222,7 @@ impl UccContext {
         Ok(Self {
             inner: std::sync::Arc::new(UccContextInner {
                 handle: context,
+                _oob: oob,
                 _lib: lib,
             }),
         })
@@ -361,9 +366,9 @@ impl std::ops::BitOr for UccContextAttrField {
 ///
 /// * `type_` — `UCC_CONTEXT_EXCLUSIVE`
 /// * `sync_type` — `UCC_SYNC_COLLECTIVES`
-/// * OOB callbacks — all set to `None` / null
+/// * No out-of-band exchange, see [`with_oob`](Self::with_oob)
 #[must_use = "Context params should be used to create a context"]
-pub struct UccContextParams(ucc_context_params);
+pub struct UccContextParams(ucc_context_params, Option<Oob>);
 
 impl UccContextParams {
     pub(crate) fn is_shared(&self) -> bool {
@@ -379,15 +384,9 @@ impl Default for UccContextParams {
         let mut params: ucc_context_params = unsafe { std::mem::zeroed() };
         params.type_ = UccContextType::Exclusive.as_raw();
         params.sync_type = ucc_coll_sync_type_t_UCC_SYNC_COLLECTIVES;
-        params.oob.allgather = None;
-        params.oob.req_test = None;
-        params.oob.req_free = None;
-        params.oob.coll_info = std::ptr::null_mut();
-        params.oob.n_oob_eps = 0;
-        params.oob.oob_ep = 0;
         params.mask = ucc_context_params_field_UCC_CONTEXT_PARAM_FIELD_TYPE as u64
             | ucc_context_params_field_UCC_CONTEXT_PARAM_FIELD_SYNC_TYPE as u64;
-        Self(params)
+        Self(params, None)
     }
 }
 
@@ -412,14 +411,33 @@ impl UccContextParams {
         self.0.mask |= crate::bindings::ucc_context_params_field_UCC_CONTEXT_PARAM_FIELD_ID as u64;
     }
 
-    /// Set OOB callbacks.
+    /// Set how the processes of this context exchange data.
     ///
-    /// Takes the same native [`UccOobColl`] wrapper used by team creation:
-    /// `ucc_context_params.oob` and `ucc_team_params.oob` are the *same* C type
-    /// (`ucc_context_oob_coll_t` is an alias of `ucc_oob_coll_t`), so one Rust
-    /// wrapper covers both.
-    pub fn with_oob(&mut self, oob: UccOobColl) {
-        self.0.oob = oob.into();
+    /// UCC then sets up the context for all `size` processes together, so all of
+    /// them must create it, and later destroy it, at the same time. Teams still
+    /// need [`UccTeamParams::with_oob`], which describes `exchange`.
+    ///
+    /// UCC runs the last exchange while it destroys the context. It makes
+    /// progress for the other processes between polls, and they may need that
+    /// to close their connections. An exchange that blocks there can hang all
+    /// of them, so it should return a pending future instead.
+    ///
+    /// The context owns `exchange` and drops it after UCC has destroyed the
+    /// context. It is leaked if the context is.
+    ///
+    /// # Safety
+    ///
+    /// As for [`UccTeamParams::with_oob`].
+    ///
+    /// [`UccTeamParams::with_oob`]: crate::team::UccTeamParams::with_oob
+    pub unsafe fn with_oob<F, E>(&mut self, rank: u32, size: u32, exchange: F)
+    where
+        F: Fn(&[u8]) -> E + Send + 'static,
+        E: Future<Output = Result<Vec<u8>, UccStatus>> + 'static,
+    {
+        let oob = Oob::new(size, exchange);
+        self.0.oob = oob.descriptor(rank);
+        self.1 = Some(oob);
         // UCC honors ctx_params.oob only when UCC_CONTEXT_PARAM_FIELD_OOB
         // (UCC_BIT(2)) is set: ucc_copy_context_params gates the oob copy on
         // that bit, so without it the callbacks are silently ignored.
@@ -476,55 +494,15 @@ mod tests {
     }
 
     #[test]
-    fn test_ucc_context_params_with_oob() {
-        unsafe extern "C" fn req_test(_request: *mut std::ffi::c_void) -> i32 {
-            0
-        }
-        let oob = UccOobColl {
-            allgather: None,
-            req_test: Some(req_test),
-            req_free: None,
-            coll_info: std::ptr::null_mut(),
-            n_oob_eps: 4,
-            oob_ep: 1,
-        };
-        let mut params = UccContextParams::default();
-        assert!(
-            params.0.mask & ucc_context_params_field_UCC_CONTEXT_PARAM_FIELD_OOB as u64 == 0,
-            "default params must not claim the OOB field"
-        );
-        params.with_oob(oob);
-        assert_eq!(params.0.oob.n_oob_eps, 4);
-        assert_eq!(params.0.oob.oob_ep, 1);
-        assert!(params.0.oob.req_test.is_some());
-        assert!(params.0.oob.allgather.is_none());
-    }
-
-    #[test]
     fn test_ucc_context_params_with_oob_sets_mask_bit() {
-        // UCC honors ctx_params.oob only when UCC_CONTEXT_PARAM_FIELD_OOB
-        // (UCC_BIT(2)) is set — ucc_copy_context_params gates on that bit.
-        unsafe extern "C" fn req_test(_request: *mut std::ffi::c_void) -> i32 {
-            0
-        }
-        let oob = UccOobColl {
-            allgather: None,
-            req_test: Some(req_test),
-            req_free: None,
-            coll_info: std::ptr::null_mut(),
-            n_oob_eps: 2,
-            oob_ep: 0,
-        };
+        // UCC ignores the callbacks without this bit.
+        let field = ucc_context_params_field_UCC_CONTEXT_PARAM_FIELD_OOB as u64;
         let mut params = UccContextParams::default();
-        // Bit must NOT be set before with_oob.
-        assert!(params.0.mask & ucc_context_params_field_UCC_CONTEXT_PARAM_FIELD_OOB as u64 == 0);
-        params.with_oob(oob);
-        // Bit MUST be set after with_oob — otherwise UCC silently ignores
-        // the OOB callbacks during context creation.
-        assert!(
-            params.0.mask & ucc_context_params_field_UCC_CONTEXT_PARAM_FIELD_OOB as u64 != 0,
-            "with_oob must set UCC_CONTEXT_PARAM_FIELD_OOB"
-        );
+        assert_eq!(params.0.mask & field, 0);
+        // SAFETY: no context is created with these params.
+        unsafe { params.with_oob(1, 4, |send| std::future::ready(Ok(send.repeat(4)))) };
+        assert_ne!(params.0.mask & field, 0);
+        assert_eq!((params.0.oob.n_oob_eps, params.0.oob.oob_ep), (4, 1));
     }
 
     #[test]

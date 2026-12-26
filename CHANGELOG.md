@@ -10,8 +10,9 @@
 - `UccCollective` and `CollectiveBuilder` have no lifetime parameter. `UccCollective::post` takes `&mut self`.
 - `UccCollective::finalize` takes `self`, so a finalized collective can no longer be used. Before, most calls after `finalize()` dereferenced a null pointer from safe code. `is_valid()` is removed, because it would always be true.
 - Finalizing a running collective returns `InProgress` instead of `ErrInvalidParam`, and finalizing a failed one returns the error it failed with.
+- `UccTeamParams::with_oob` and `UccContextParams::with_oob` take `(rank, size, exchange)`, where `exchange` is a Rust function that returns a future, and are `unsafe`, because UCC trusts the exchanged data. The team or context owns the function. Before, safe code could pass C callbacks with a pointer that was invalid or did not live long enough, and UCC uses a context's pointer even while destroying the context. On a team, `with_oob` also sets the size and endpoint. `UccOobColl` is removed.
 - `UccContextType` is the native enum replacing `ucc_context_type_t` in `UccContextParams::with_type()` and `UccContextAttrs::context_type()` (#36).
-- `UccContextParams` no longer exposes `inner_mut()`; use typed setters instead. `with_oob()` takes the native `UccOobColl` wrapper instead of raw `ucc_context_oob_coll_t` (#36).
+- `UccContextParams` no longer exposes `inner_mut()`; use typed setters instead (#36).
 - `UccContextAttrs` exposes native attribute values through typed getters, including `context_type()` (#36).
 - `UccContextConfig::handle()` is now `pub(crate)`; the `bindings` module is now `pub(crate)`, so bindgen types are no longer reachable from downstream crates (#36).
 - `UccExecutionEngineParams` no longer exposes `inner_mut()`; use `with_type(UccEeType)` and `with_context(ptr, size)` instead of modifying raw `ucc_ee_params` fields (#32).
@@ -20,7 +21,6 @@
 - `UccExecutionEngine::{handle, as_raw}()` and the raw-event setters `set_event_raw`/`ack_event_raw` are now `pub(crate)`, so raw execution-engine handles and events no longer appear in public signatures (#32).
 - Wrap collective.rs FFI types: `UccEvent` and `UccExecutionEngine` replace raw `ucc_ev_t`/`ucc_ee_h` in `Collective::triggered_post()` signatures; `as_raw()` on `UccCollectiveType`, `UccReductionOp`, `DataType` is `pub(crate)`; `UccCollective::request()` is removed (#38)
 - `UccPostOrdering` is the native enum replacing `ucc_post_ordering_t` in public signatures.
-- `UccOobColl` is the native wrapper replacing raw `ucc_oob_coll_t` and its context alias `ucc_context_oob_coll_t` in public signatures.
 - `UccTeamParams` replaces raw team parameters in public signatures; `inner_mut()` is removed in favor of typed setters.
 - `UccTeamAttrs` replaces raw team attributes returned by `UccTeam::get_attr()` and provides typed getters.
 - `UccTeam::handle()` is now `pub(crate)`.
@@ -51,6 +51,7 @@
 - Add edge-case tests for allgather_counts: `allgather_counts_zero_send_elems` and `allgather_counts_single_rank` (#49)
 
 ### Fixes
+- Without `with_oob`, creating a team of several processes, or with an endpoint other than 0, returns `ErrInvalidParam`. The first crashed UCC. The second let `UccTeam::gather` and `reduce` crash, because the only process did not count as the root.
 - When creating a `UccTeam` fails or times out, or UCC fails to destroy one, its context is leaked. It used to be destroyed while the team was still live, which UCC forbids.
 - `CollectiveBuilder::init` checks its arguments before calling UCC. Safe code could make UCC read and write outside the slices, or crash, with a count larger than the buffer, counts that disagree, a GatherV, ScatterV or AlltoallV, or an invalid `with_dtype_raw` value. These now return `ErrInvalidParam` (`ErrNotSupported` for the V types). See the `CollectiveBuilder` docs for the count each collective expects.
 - Dropping a persistent `UccCollective` that was posted again and is still running no longer tries to finalize it.
@@ -82,7 +83,7 @@
 - Replace `params.inner_mut().ee_context = ...` with `params.with_context(ptr, size)`
 - Raw execution engine handle access via `handle()` is now internal; use EE methods directly
 - Replace `ucc_context_type_t_UCC_CONTEXT_EXCLUSIVE` with `UccContextType::Exclusive` and `ucc_context_type_t_UCC_CONTEXT_SHARED` with `UccContextType::Shared`
-- For context/team OOB callbacks, construct the native `UccOobColl` (from `team.rs`) instead of the raw `ucc_context_oob_coll_t` / `ucc_oob_coll_t` — they are the same C type
+- Replace OOB callbacks with one Rust function, passed to `with_oob`. For a blocking exchange, return `std::future::ready(result)`
 - Bindgen types are no longer re-exported: `ucc::bindings` is `pub(crate)`, so downstream crates must use the native wrappers
 
 ### Downstream Migration (Issue #60)
@@ -97,13 +98,11 @@ Replace direct imports from `ucc::bindings`:
 // Import ucc_oob_coll_t and ucc_oob_context_t from ucc::bindings.
 ```
 
-With the native wrapper:
+With a Rust function, which the team owns:
 ```rust
-// NEW - use the public API
-use ucc::team::UccOobColl;
+// NEW - `allgather` returns the bytes of every rank, in rank order
+unsafe { params.with_oob(rank, size, move |send| std::future::ready(allgather(send))) };
 ```
-
-The `UccOobColl` type wraps the same C struct (`ucc_oob_coll_t`) but is the public, stable interface.
 
 **Request Status Access (gups-rs/src/comm.rs:473, :510; openshmem-rs/src/coll.rs:144, :194)**
 
@@ -141,7 +140,7 @@ The methods `is_complete()`, `is_in_progress()`, `raw_status()`, and `check()` a
 
 | Old Pattern | New Pattern |
 |-------------|-------------|
-| `ucc::bindings::ucc_oob_coll_t` | `ucc::team::UccOobColl` |
+| `ucc::bindings::ucc_oob_coll_t` | A function passed to `UccTeamParams::with_oob` |
 | `ucc::bindings::ucc_status_t_UCC_OK` | `ucc::status::UccStatus::Ok` |
 | The `status` field accessed through `req.request()` | `req.raw_status()` or `req.is_complete()` |
 | `ucc::bindings::*` (any) | Use the corresponding public wrapper type |

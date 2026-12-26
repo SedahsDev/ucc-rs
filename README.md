@@ -59,7 +59,7 @@ fn main() {
 }
 ```
 
-Single-rank team barrier sketch (multi-rank collectives usually need OOB + DVM):
+Single-rank team barrier sketch (a team of several processes needs `UccTeamParams::with_oob`):
 
 ```rust
 use ucc::context::UccContext;
@@ -70,8 +70,6 @@ fn main() {
     let lib = UccLib::init().unwrap();
     let ctx = UccContext::new(lib).unwrap();
     let team = UccTeam::new(ctx.clone()).unwrap();
-    // With a context like this one, a team of several processes also needs
-    // `UccTeamParams::with_oob`.
     let _ = team;
 }
 ```

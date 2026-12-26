@@ -93,7 +93,8 @@ impl UccLibMulti {
 pub struct UccContextMulti(UccContext);
 
 // SAFETY: the context is shared and its library was granted
-// UCC_THREAD_MULTIPLE, so any thread may use it. This is its only owner.
+// UCC_THREAD_MULTIPLE, so any thread may use it. This is its only owner. Its
+// exchange function is `Send`.
 unsafe impl Send for UccContextMulti {}
 
 impl UccContextMulti {

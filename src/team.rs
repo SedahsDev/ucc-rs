@@ -32,7 +32,9 @@ use crate::collective::{
 };
 use crate::context::UccContext;
 use crate::lib_init::UccSyncType;
+use crate::oob::Oob;
 use crate::status::{check_status, UccError, UccStatus};
+use std::future::Future;
 
 /// Collective posting ordering.
 #[repr(u32)]
@@ -57,51 +59,6 @@ impl From<crate::bindings::ucc_post_ordering_t> for UccPostOrdering {
 impl From<UccPostOrdering> for crate::bindings::ucc_post_ordering_t {
     fn from(ordering: UccPostOrdering) -> Self {
         ordering as Self
-    }
-}
-
-/// Native out-of-band collective descriptor.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct UccOobColl {
-    pub allgather: Option<
-        unsafe extern "C" fn(
-            *mut std::ffi::c_void,
-            *mut std::ffi::c_void,
-            usize,
-            *mut std::ffi::c_void,
-            *mut *mut std::ffi::c_void,
-        ) -> i32,
-    >,
-    pub req_test: Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> i32>,
-    pub req_free: Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> i32>,
-    pub coll_info: *mut std::ffi::c_void,
-    pub n_oob_eps: usize,
-    pub oob_ep: usize,
-}
-
-impl From<UccOobColl> for crate::bindings::ucc_oob_coll_t {
-    fn from(oob: UccOobColl) -> Self {
-        crate::bindings::ucc_oob_coll {
-            allgather: oob.allgather,
-            req_test: oob.req_test,
-            req_free: oob.req_free,
-            coll_info: oob.coll_info,
-            n_oob_eps: oob.n_oob_eps as u32,
-            oob_ep: oob.oob_ep as u32,
-        }
-    }
-}
-
-impl From<crate::bindings::ucc_oob_coll_t> for UccOobColl {
-    fn from(raw: crate::bindings::ucc_oob_coll_t) -> Self {
-        Self {
-            allgather: raw.allgather,
-            req_test: raw.req_test,
-            req_free: raw.req_free,
-            coll_info: raw.coll_info,
-            n_oob_eps: raw.n_oob_eps as usize,
-            oob_ep: raw.oob_ep as usize,
-        }
     }
 }
 
@@ -143,6 +100,8 @@ impl Default for UccMemMapParams {
 struct UccTeamInner {
     handle: ucc_team_h,
     ctx: UccContext,
+    /// UCC may call it until the team is destroyed.
+    oob: Option<Oob>,
 }
 
 impl UccTeamInner {
@@ -164,8 +123,9 @@ impl UccTeamInner {
         let result = check_status(status);
         if result.is_err() {
             // The team is still live, and UCC forbids destroying its context
-            // before it. Leak a reference so that the context stays alive.
-            std::mem::forget(self.ctx.clone());
+            // before it. Leak a reference so that the context stays alive, and
+            // the exchange function, which the team still points to.
+            std::mem::forget((self.ctx.clone(), self.oob.take()));
         }
         result
     }
@@ -213,14 +173,19 @@ impl UccTeam {
     /// 2. `ucc_team_create_test` — polls until the team is ready
     ///
     /// For a root team, the context array contains a single context handle.
+    ///
+    /// Without [`UccTeamParams::with_oob`], this returns `ErrInvalidParam` for
+    /// a team of several processes and for an endpoint other than 0.
     #[must_use = "Result should be checked"]
     #[allow(clippy::arc_with_non_send_sync)]
     // `Arc` because the Multi types move this handle between threads.
     pub fn with_params(ctx: UccContext, team_params: UccTeamParams) -> Result<Self, UccStatus> {
+        team_params.check()?;
         let mut team: ucc_team_h = std::ptr::null_mut();
         let ctx_handle = ctx.handle();
         let params_ptr: *const ucc_team_params = &team_params.params;
         let deadline = std::time::Instant::now() + team_params.create_timeout;
+        let oob = team_params.oob;
 
         // Phase 1: Post team creation
         let status = unsafe {
@@ -233,8 +198,12 @@ impl UccTeam {
         };
         if let Err(status) = check_status(status) {
             // UCC may have created the team before it failed. Dropping it also
-            // leaks the context if UCC refuses to destroy it.
-            drop(UccTeamInner { handle: team, ctx });
+            // leaks what it uses if UCC refuses to destroy it.
+            drop(UccTeamInner {
+                handle: team,
+                ctx,
+                oob,
+            });
             return Err(status);
         }
         if team.is_null() {
@@ -252,8 +221,12 @@ impl UccTeam {
             }
             if test_status != crate::bindings::ucc_status_t_UCC_INPROGRESS {
                 // ucc.h: the caller must destroy a team whose creation failed.
-                // Dropping it also leaks the context if UCC refuses.
-                drop(UccTeamInner { handle: team, ctx });
+                // Dropping it also leaks what it uses if UCC refuses.
+                drop(UccTeamInner {
+                    handle: team,
+                    ctx,
+                    oob,
+                });
                 return Err(UccStatus::from_raw(test_status));
             }
             // Progress the context while waiting
@@ -262,15 +235,19 @@ impl UccTeam {
                 // UCC documents ucc_team_destroy as invalid while
                 // ucc_team_create_post is in progress (ucc.h:1589-1595).
                 // Intentionally leak this incomplete handle rather than invoke
-                // undefined behavior, and its context, which must outlive it.
-                std::mem::forget(ctx);
+                // undefined behavior, and what it uses, which must outlive it.
+                std::mem::forget((ctx, oob));
                 return Err(UccStatus::Known(UccError::ErrTimedOut));
             }
             std::thread::sleep(std::time::Duration::from_micros(100));
         }
 
         Ok(Self {
-            inner: std::sync::Arc::new(UccTeamInner { handle: team, ctx }),
+            inner: std::sync::Arc::new(UccTeamInner {
+                handle: team,
+                ctx,
+                oob,
+            }),
         })
     }
 
@@ -641,6 +618,7 @@ impl UccTeamAttrs {
 #[must_use = "Team params should be used to create a team"]
 pub struct UccTeamParams {
     params: ucc_team_params,
+    oob: Option<Oob>,
     create_timeout: std::time::Duration,
 }
 
@@ -664,16 +642,30 @@ impl Default for UccTeamParams {
         params.mask |= ucc_team_params_field_UCC_TEAM_PARAM_FIELD_EP_RANGE as u64;
         Self {
             params,
+            oob: None,
             create_timeout: std::time::Duration::from_secs(30),
         }
     }
 }
 
 impl UccTeamParams {
+    /// Without an exchange function, only a single process with endpoint 0 is
+    /// valid. UCC does not check this. It calls the team's own OOB callbacks
+    /// even if its context has some, so a larger team would crash. With another
+    /// endpoint, no process would count as the root of a rooted collective.
+    fn check(&self) -> Result<(), UccStatus> {
+        let params = &self.params;
+        if self.oob.is_none() && (params.team_size > 1 || params.ep != 0) {
+            return Err(UccStatus::Known(UccError::ErrInvalidParam));
+        }
+        Ok(())
+    }
+
     /// Set the maximum time to wait for asynchronous team creation.
     ///
     /// A zero duration causes the first incomplete poll to time out. The
-    /// default is 30 seconds.
+    /// default is 30 seconds. It cannot interrupt an exchange that blocks, see
+    /// [`with_oob`](Self::with_oob).
     pub fn with_create_timeout(&mut self, timeout: std::time::Duration) -> &mut Self {
         self.create_timeout = timeout;
         self
@@ -707,14 +699,49 @@ impl UccTeamParams {
         self
     }
 
-    /// Set the OOB (out-of-band) collective for team creation.
+    /// Set how the processes exchange data while UCC creates the team.
     ///
-    /// The OOB collective is a struct containing function pointers for
-    /// out-of-band communication (allgather) used during team setup.
-    pub fn with_oob(&mut self, oob: UccOobColl) -> &mut Self {
-        self.params.oob = oob.into();
+    /// Every team of several processes needs this. It also sets the team size
+    /// to `size` and the endpoint to `rank`.
+    ///
+    /// UCC calls `exchange` with this process's bytes. The future it returns
+    /// must give the bytes of all processes, in rank order. All of them send the
+    /// same number of bytes. An exchange that blocks can return
+    /// [`std::future::ready`]. UCC polls the future until it completes, so the
+    /// waker does nothing. A panic in `exchange` aborts the process.
+    ///
+    /// The team owns `exchange` and drops it after UCC has destroyed the team.
+    /// It is leaked if the team is.
+    ///
+    /// # Safety
+    ///
+    /// UCC uses the exchanged data as addresses and ranks without checking it.
+    /// `exchange` must therefore be a real allgather: `size` processes each pass
+    /// a different `rank` below `size`, they start their exchanges in the same
+    /// order, and a successful result holds exactly what each of them sent.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use ucc::{context::UccContext, team::{UccTeam, UccTeamParams}, UccStatus};
+    /// # fn allgather(send: &[u8]) -> Result<Vec<u8>, UccStatus> { unimplemented!() }
+    /// # fn create(ctx: UccContext, rank: u32, size: u32) -> Result<UccTeam, UccStatus> {
+    /// let mut params = UccTeamParams::default();
+    /// // SAFETY: `allgather` exchanges the bytes among all `size` processes.
+    /// unsafe { params.with_oob(rank, size, |send| std::future::ready(allgather(send))) };
+    /// UccTeam::with_params(ctx, params)
+    /// # }
+    /// ```
+    pub unsafe fn with_oob<F, E>(&mut self, rank: u32, size: u32, exchange: F) -> &mut Self
+    where
+        F: Fn(&[u8]) -> E + Send + 'static,
+        E: Future<Output = Result<Vec<u8>, UccStatus>> + 'static,
+    {
+        let oob = Oob::new(size, exchange);
+        self.params.oob = oob.descriptor(rank);
         self.params.mask |= ucc_team_params_field_UCC_TEAM_PARAM_FIELD_OOB as u64;
-        self
+        self.oob = Some(oob);
+        self.with_team_size(size.into()).with_ep(rank.into())
     }
 
     /// Set the maximum number of outstanding collectives.
@@ -1045,54 +1072,68 @@ mod tests {
             assert_eq!(team.destroy(), Ok(()));
         }
 
-        unsafe extern "C" fn oob_allgather(
-            _send: *mut std::ffi::c_void,
-            _recv: *mut std::ffi::c_void,
-            _len: usize,
-            info: *mut std::ffi::c_void,
-            request: *mut *mut std::ffi::c_void,
-        ) -> i32 {
-            *request = info;
-            0
-        }
-        unsafe extern "C" fn oob_never_done(_request: *mut std::ffi::c_void) -> i32 {
-            crate::bindings::ucc_status_t_UCC_INPROGRESS
-        }
-        unsafe extern "C" fn oob_fails(_request: *mut std::ffi::c_void) -> i32 {
-            crate::bindings::ucc_status_t_UCC_ERR_NO_MESSAGE
-        }
-        unsafe extern "C" fn oob_free(_request: *mut std::ffi::c_void) -> i32 {
-            0
-        }
-
         #[test]
-        fn failed_creation_keeps_the_context_alive() {
-            let timed_out = UccStatus::Known(UccError::ErrTimedOut);
-            let failed = UccStatus::Known(UccError::ErrNoMessage);
-            for (req_test, expected) in [
-                (oob_never_done as unsafe extern "C" fn(_) -> _, timed_out),
-                (oob_fails, failed),
-            ] {
+        fn failed_creation_keeps_what_the_team_uses() {
+            let timed_out = UccError::ErrTimedOut;
+            let failed = UccError::ErrNoMessage;
+            for expected in [timed_out, failed] {
                 let lib = UccLib::init().unwrap();
                 let ctx = UccContext::new(lib.clone()).unwrap();
+                let state = std::sync::Arc::new(());
+                let owned = state.clone();
                 let mut params = UccTeamParams::default();
-                params
-                    .with_team_size(2)
-                    .with_ep(0)
-                    .with_create_timeout(std::time::Duration::from_millis(20))
-                    .with_oob(UccOobColl {
-                        allgather: Some(oob_allgather),
-                        req_test: Some(req_test),
-                        req_free: Some(oob_free),
-                        coll_info: std::ptr::NonNull::dangling().as_ptr(),
-                        n_oob_eps: 2,
-                        oob_ep: 0,
-                    });
-                assert_eq!(UccTeam::with_params(ctx, params).err(), Some(expected));
-                // The leaked context still holds the library.
+                params.with_create_timeout(std::time::Duration::from_millis(20));
+                // SAFETY: the exchange never succeeds.
+                unsafe {
+                    params.with_oob(0, 2, move |_| {
+                        let _state = &owned;
+                        std::future::poll_fn(move |_| match expected {
+                            UccError::ErrTimedOut => std::task::Poll::Pending,
+                            error => std::task::Poll::Ready(Err(UccStatus::Known(error))),
+                        })
+                    })
+                };
+                let error = UccTeam::with_params(ctx, params).err();
+                assert_eq!(error, Some(UccStatus::Known(expected)));
+                // The leaked team keeps its exchange function, and its context,
+                // which holds the library.
+                assert_eq!(std::sync::Arc::strong_count(&state), 2);
                 let refused = Err(UccStatus::Known(UccError::ErrInvalidParam));
                 assert_eq!(lib.finalize(), refused);
             }
+        }
+
+        #[test]
+        fn a_team_drops_its_exchange_function() {
+            let ctx = UccContext::new(UccLib::init().unwrap()).unwrap();
+            let state = std::sync::Arc::new(());
+            let owned = state.clone();
+            let mut params = UccTeamParams::default();
+            // SAFETY: a single process receives what it sends.
+            unsafe {
+                params.with_oob(0, 1, move |send| {
+                    let _state = &owned;
+                    std::future::ready(Ok(send.to_vec()))
+                })
+            };
+            let team = UccTeam::with_params(ctx, params).unwrap();
+            assert_eq!(std::sync::Arc::strong_count(&state), 2);
+            assert_eq!(team.destroy(), Ok(()));
+            assert_eq!(std::sync::Arc::strong_count(&state), 1);
+        }
+
+        #[test]
+        fn params_that_ucc_does_not_check_are_refused() {
+            let ctx = UccContext::new(UccLib::init().unwrap()).unwrap();
+            let refused = Some(UccStatus::Known(UccError::ErrInvalidParam));
+            // Several processes, but no way to exchange data.
+            let mut params = UccTeamParams::default();
+            params.with_team_size(2);
+            assert_eq!(UccTeam::with_params(ctx.clone(), params).err(), refused);
+            // The only process of a team is not its root.
+            let mut params = UccTeamParams::default();
+            params.with_ep(1);
+            assert_eq!(UccTeam::with_params(ctx, params).err(), refused);
         }
 
         #[test]
@@ -1106,6 +1147,7 @@ mod tests {
             let inner = std::sync::Arc::new(UccTeamInner {
                 handle: not_active.as_mut_ptr().cast(),
                 ctx,
+                oob: None,
             });
             let refused = Err(UccStatus::Known(UccError::ErrInvalidParam));
             assert_eq!(UccTeam { inner }.destroy(), refused);

@@ -68,6 +68,7 @@ pub mod context;
 pub mod event_engine;
 pub mod lib_init;
 pub mod memory;
+mod oob;
 pub mod status;
 pub mod team;
 pub mod typestate;
