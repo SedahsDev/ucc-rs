@@ -174,8 +174,8 @@ impl UccTeam {
     ///
     /// For a root team, the context array contains a single context handle.
     ///
-    /// Returns `ErrInvalidParam` for a team of several processes without
-    /// [`UccTeamParams::with_oob`], and for an endpoint outside the team.
+    /// Without [`UccTeamParams::with_oob`], this returns `ErrInvalidParam` for
+    /// a team of several processes and for an endpoint other than 0.
     #[must_use = "Result should be checked"]
     #[allow(clippy::arc_with_non_send_sync)]
     // `Arc` because the Multi types move this handle between threads.
@@ -649,13 +649,13 @@ impl Default for UccTeamParams {
 }
 
 impl UccTeamParams {
-    /// Refuse invalid params that UCC does not check itself.
+    /// Without an exchange function, only a single process with endpoint 0 is
+    /// valid. UCC does not check this. It calls the team's own OOB callbacks
+    /// even if its context has some, so a larger team would crash. With another
+    /// endpoint, no process would count as the root of a rooted collective.
     fn check(&self) -> Result<(), UccStatus> {
         let params = &self.params;
-        // UCC calls the team's own OOB callbacks even if its context has some.
-        let no_exchange = params.team_size > 1 && self.oob.is_none();
-        let contiguous = params.ep_range == UccEpRangeType::CONTIG.0;
-        if no_exchange || (contiguous && params.ep >= params.team_size) {
+        if self.oob.is_none() && (params.team_size > 1 || params.ep != 0) {
             return Err(UccStatus::Known(UccError::ErrInvalidParam));
         }
         Ok(())
@@ -1130,7 +1130,7 @@ mod tests {
             let mut params = UccTeamParams::default();
             params.with_team_size(2);
             assert_eq!(UccTeam::with_params(ctx.clone(), params).err(), refused);
-            // An endpoint outside the team.
+            // The only process of a team is not its root.
             let mut params = UccTeamParams::default();
             params.with_ep(1);
             assert_eq!(UccTeam::with_params(ctx, params).err(), refused);

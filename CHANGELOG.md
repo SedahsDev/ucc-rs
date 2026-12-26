@@ -51,7 +51,7 @@
 - Add edge-case tests for allgather_counts: `allgather_counts_zero_send_elems` and `allgather_counts_single_rank` (#49)
 
 ### Fixes
-- Creating a team of several processes without `with_oob`, or with an endpoint outside the team, returns `ErrInvalidParam`. Without `with_oob`, UCC crashed.
+- Without `with_oob`, creating a team of several processes, or with an endpoint other than 0, returns `ErrInvalidParam`. The first crashed UCC. The second let `UccTeam::gather` and `reduce` crash, because the only process did not count as the root.
 - When creating a `UccTeam` fails or times out, or UCC fails to destroy one, its context is leaked. It used to be destroyed while the team was still live, which UCC forbids.
 - `CollectiveBuilder::init` checks its arguments before calling UCC. Safe code could make UCC read and write outside the slices, or crash, with a count larger than the buffer, counts that disagree, a GatherV, ScatterV or AlltoallV, or an invalid `with_dtype_raw` value. These now return `ErrInvalidParam` (`ErrNotSupported` for the V types). See the `CollectiveBuilder` docs for the count each collective expects.
 - Dropping a persistent `UccCollective` that was posted again and is still running no longer tries to finalize it.

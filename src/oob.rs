@@ -22,7 +22,8 @@ struct State {
 /// Owns an exchange function. UCC holds a pointer to it, so it must outlive the
 /// context or team that was created with its [`descriptor`](Self::descriptor).
 pub(crate) struct Oob {
-    // Not a `Box`, because moving one would invalidate UCC's pointer.
+    // Not a `Box`: Rust may assume that nothing else points into a `Box` that
+    // moves, but UCC does.
     state: Arc<State>,
 }
 
@@ -63,7 +64,7 @@ struct Request {
 /// # Safety
 ///
 /// `info` must come from [`Oob::descriptor`] and its `Oob` must be alive. `send`
-/// must hold `len` bytes. `recv` must have room for `len` bytes per process
+/// must have `len` bytes. `recv` must have room for `len` bytes per process
 /// until the request completes.
 unsafe extern "C" fn allgather(
     send: *mut c_void,
@@ -73,14 +74,14 @@ unsafe extern "C" fn allgather(
     request: *mut *mut c_void,
 ) -> ucc_status_t {
     let state = &*(info as *const State);
-    let send = match len {
-        0 => &[],
-        _ => std::slice::from_raw_parts(send as *const u8, len),
-    };
+    // UCC leaves some of these bytes uninitialized, so they cannot be borrowed
+    // as a slice. A volatile read gives each of them some fixed value.
+    let send = send as *const u8;
+    let send: Vec<u8> = (0..len).map(|i| send.add(i).read_volatile()).collect();
     // A failure is reported by `req_test`, never here: if this call fails, UCC
     // 1.9.0 frees the team's rank array but keeps the pointer to it.
     let started = Request {
-        exchange: (state.start)(send),
+        exchange: (state.start)(&send),
         status: ucc_status_t_UCC_INPROGRESS,
         recv: recv.cast(),
         recv_len: len * state.size,
