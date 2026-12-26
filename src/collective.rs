@@ -263,13 +263,15 @@ impl DataType {
 /// | Broadcast | elements | ignored |
 /// | Allgather, Gather | elements per rank | `n` times the source |
 /// | ReduceScatter, Scatter | `n` times the destination | elements per rank |
+/// | ScatterV | only the default for `with_dst_count`, see [`with_src_blocks`](Self::with_src_blocks) | elements for this rank |
 /// | Alltoall | elements for all ranks, a multiple of `n` | same as source |
 /// | Barrier, FanIn, FanOut | ignored | ignored |
 ///
-/// Reduce, Gather and Scatter check the counts against each other only on the
-/// root.
+/// Reduce, Gather, Scatter and ScatterV check the counts against each other only
+/// on the root.
 /// In-place Allgather, Gather and ReduceScatter take their total from the
-/// destination count, and in-place Scatter from the source count.
+/// destination count, and in-place Scatter from the source count. An in-place
+/// ScatterV leaves the root's own block where it is.
 ///
 /// `init` returns `ErrInvalidParam`, without calling UCC, if:
 ///
@@ -278,17 +280,18 @@ impl DataType {
 /// * the raw datatype is not a predefined one, or a flag needs an argument
 ///   the builder cannot set (timeout, memory handles)
 ///
-/// It returns `ErrNotSupported` for GatherV, ScatterV and AlltoallV, which
-/// need per-rank counts that the builder cannot express.
+/// It returns `ErrNotSupported` for GatherV and AlltoallV, whose per-rank counts
+/// the builder cannot express.
 ///
 /// A broadcast uses only the source, and receives into it on every rank but
 /// the root. Barrier, FanIn and FanOut use no buffer. Only the root uses the
-/// destination of Reduce and Gather and the source of Scatter.
+/// destination of Reduce and Gather and the source of Scatter and ScatterV.
 pub struct CollectiveBuilder {
     coll_type: UccCollectiveType,
     /// Not set by [`Self::with_inplace`], which only sets `dst`.
     src: Option<Buffer>,
     dst: Option<Buffer>,
+    src_blocks: Option<Blocks>,
     count: Option<u64>,
     dst_count: Option<u64>,
     datatype: Option<u32>,
@@ -296,6 +299,33 @@ pub struct CollectiveBuilder {
     root: Option<u64>,
     tag: Option<u16>,
     flags: u64,
+    /// `dst` is the source too. Only the in-place setters set this.
+    in_place: bool,
+}
+
+/// One block of a buffer per rank, in elements. UCC reads both arrays while the
+/// collective runs.
+#[derive(Debug)]
+struct Blocks {
+    counts: Vec<u64>,
+    displacements: Vec<u64>,
+}
+
+impl Blocks {
+    /// The elements a buffer needs to hold every block. `None` if there is not
+    /// one block for each of `ranks`, or if a block ends past `u64::MAX`.
+    fn extent(&self, ranks: u64) -> Option<u64> {
+        let Self {
+            counts,
+            displacements,
+        } = self;
+        if counts.len() as u64 != ranks || displacements.len() as u64 != ranks {
+            return None;
+        }
+        let ends = counts.iter().zip(displacements);
+        ends.map(|(count, at)| at.checked_add(*count))
+            .try_fold(0, |extent, end| Some(end?.max(extent)))
+    }
 }
 
 enum Buffer {
@@ -341,9 +371,9 @@ pub struct Buffers {
     pub dst: Vec<u8>,
 }
 
-/// Flags that need no argument beyond what [`CollectiveBuilder`] sets.
-const SUPPORTED_FLAGS: u64 = (ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE
-    | ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_PERSISTENT
+/// Flags that need no argument beyond what [`CollectiveBuilder`] sets, without
+/// the in-place flag, which only the in-place setters set.
+const SUPPORTED_FLAGS: u64 = (ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_PERSISTENT
     | ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_COUNT_64BIT
     | ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_DISPLACEMENTS_64BIT
     | ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_CONTIG_SRC_BUFFER
@@ -360,6 +390,7 @@ impl CollectiveBuilder {
             coll_type,
             src: None,
             dst: None,
+            src_blocks: None,
             count: None,
             dst_count: None,
             datatype: None,
@@ -367,17 +398,29 @@ impl CollectiveBuilder {
             root: None,
             tag: None,
             flags: 0,
+            in_place: false,
         }
     }
 
-    /// Set the source buffer.
+    /// Forget an in-place buffer, because a separate one is being set. Its
+    /// length was given for in-place use only.
+    fn not_in_place(mut self) -> Self {
+        if std::mem::take(&mut self.in_place) {
+            self.dst = None;
+        }
+        self
+    }
+
+    /// Set the source buffer. Replaces an in-place buffer.
     pub fn with_src(mut self, src: Vec<u8>) -> Self {
+        self = self.not_in_place();
         self.src = Some(Buffer::Owned(src));
         self
     }
 
-    /// Set the destination buffer.
+    /// Set the destination buffer. Replaces an in-place buffer.
     pub fn with_dst(mut self, dst: Vec<u8>) -> Self {
+        self = self.not_in_place();
         self.dst = Some(Buffer::Owned(dst));
         self
     }
@@ -387,30 +430,73 @@ impl CollectiveBuilder {
     pub fn with_inplace(mut self, buf: Vec<u8>) -> Self {
         self.src = None;
         self.dst = Some(Buffer::Owned(buf));
-        self.flags |= ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE as u64;
+        self.in_place = true;
         self
     }
 
-    /// Set a raw source pointer (advanced).
+    /// Set a raw source pointer (advanced). Replaces an in-place buffer.
     ///
     /// # Safety
     /// `src` must point to a valid host buffer that nothing else uses until the
-    /// collective completes, even if it is dropped earlier. Its length is not checked: it must hold
-    /// the elements given by [`Self::with_count`].
-    /// It must also be writable for a broadcast on a rank other than the root.
+    /// collective completes, even if it is dropped earlier. It must also be
+    /// writable for a broadcast on a rank other than the root.
+    ///
+    /// Its length is not checked. It must hold [`Self::with_count`] elements, or
+    /// on the root of a ScatterV every block of [`Self::with_src_blocks`].
     pub unsafe fn with_src_ptr(mut self, src: *mut std::os::raw::c_void) -> Self {
+        self = self.not_in_place();
         self.src = Some(Buffer::Raw(src));
         self
     }
 
-    /// Set a raw destination pointer (advanced).
+    /// Set a raw destination pointer (advanced). Replaces an in-place buffer.
     ///
     /// # Safety
-    /// `dst` must point to a valid host buffer that nothing else uses until the
-    /// collective completes, even if it is dropped earlier. Its length is not checked: it must hold
-    /// the elements given by [`Self::with_dst_count`].
+    /// `dst` must point to a valid, writable host buffer that nothing else uses
+    /// until the collective completes, even if it is dropped earlier.
+    ///
+    /// Its length is not checked. It must hold [`Self::with_dst_count`]
+    /// elements.
     pub unsafe fn with_dst_ptr(mut self, dst: *mut std::os::raw::c_void) -> Self {
+        self = self.not_in_place();
         self.dst = Some(Buffer::Raw(dst));
+        self
+    }
+
+    /// Use one buffer as both source and destination, given as a raw pointer
+    /// (advanced).
+    ///
+    /// # Safety
+    /// `buf` must point to a valid host buffer, initialized and writable, that
+    /// nothing else uses until the collective completes, even if it is dropped
+    /// earlier.
+    ///
+    /// Its length is not checked. It must hold [`Self::with_count`] elements and
+    /// [`Self::with_dst_count`] elements, whichever is more, and on the root of a
+    /// ScatterV also every block of [`Self::with_src_blocks`].
+    pub unsafe fn with_inplace_ptr(mut self, buf: *mut std::os::raw::c_void) -> Self {
+        self.src = None;
+        self.dst = Some(Buffer::Raw(buf));
+        self.in_place = true;
+        self
+    }
+
+    /// Set the block of the source buffer that goes to each rank, for ScatterV.
+    ///
+    /// Rank `r` receives `counts[r]` elements, starting at element
+    /// `displacements[r]`. Only the root needs this. [`Self::init`] refuses it
+    /// unless both have one entry per rank, every block lies inside the source
+    /// buffer, and, if not in place, the root's own count equals its
+    /// [`Self::with_dst_count`]. The length of a raw source is not known, so
+    /// there the caller must make sure that the blocks fit.
+    ///
+    /// The [`Self::with_dst_count`] of every other rank must equal its count here.
+    /// That is not checked, and the collective can hang if they differ.
+    pub fn with_src_blocks(mut self, counts: Vec<u64>, displacements: Vec<u64>) -> Self {
+        self.src_blocks = Some(Blocks {
+            counts,
+            displacements,
+        });
         self
     }
 
@@ -460,11 +546,10 @@ impl CollectiveBuilder {
         self
     }
 
-    /// Set collective flags. The in-place flag stays set after
-    /// [`Self::with_inplace`].
+    /// Set collective flags. [`Self::init`] refuses the in-place flag: use
+    /// [`Self::with_inplace`] or [`Self::with_inplace_ptr`].
     pub fn with_flags(mut self, flags: u64) -> Self {
-        let in_place = ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE as u64;
-        self.flags = flags | (self.flags & in_place);
+        self.flags = flags;
         self
     }
 
@@ -496,6 +581,7 @@ impl CollectiveBuilder {
                 src: self.src.map_or_else(Vec::new, Buffer::into_vec),
                 dst: self.dst.map_or_else(Vec::new, Buffer::into_vec),
             },
+            src_blocks: self.src_blocks,
         })
     }
 
@@ -529,22 +615,30 @@ impl CollectiveBuilder {
         let root = self.root.unwrap_or(0);
         let rooted = matches!(
             self.coll_type,
-            Broadcast | Reduce | Gather | Scatter | FanIn | FanOut
+            Broadcast | Reduce | Gather | Scatter | ScatterV | FanIn | FanOut
         );
         if rooted && root >= team_size {
             return Err(INVALID);
         }
 
         let is_root = rank == root;
-        let in_place = self.flags & ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE as u64 != 0;
-        let count = self.count.unwrap_or(1);
+        let in_place = self.in_place;
+        let mut count = self.count.unwrap_or(1);
         let dst_count = self.dst_count.unwrap_or(count);
+        if self.coll_type == ScatterV && is_root {
+            let blocks = self.src_blocks.as_ref().ok_or(INVALID)?;
+            count = blocks.extent(team_size).ok_or(INVALID)?;
+            // The root receives its own block too, unless it is in place.
+            if !in_place && blocks.counts[root as usize] != dst_count {
+                return Err(INVALID);
+            }
+        }
         let is_total = |total: u64, block: u64| block.checked_mul(team_size) == Some(total);
         let divides = |total: u64| total.is_multiple_of(team_size);
 
         let (counts_agree, uses_src, uses_dst) = match self.coll_type {
             Barrier | FanIn | FanOut => return Ok(()),
-            GatherV | ScatterV | AlltoallV => {
+            GatherV | AlltoallV => {
                 return Err(UccStatus::Known(UccError::ErrNotSupported));
             }
             // UCC receives into the source buffer on every rank but the root.
@@ -557,6 +651,7 @@ impl CollectiveBuilder {
             Gather => (!is_root || is_total(dst_count, count), true, is_root),
             Scatter if in_place && is_root => (divides(count), true, true),
             Scatter => (!is_root || is_total(count, dst_count), is_root, true),
+            ScatterV => (true, is_root, !(in_place && is_root)),
             Alltoall => (count == dst_count && divides(count), true, true),
             ReduceScatter if in_place => (divides(dst_count), true, true),
             ReduceScatter => (is_total(count, dst_count), true, true),
@@ -598,19 +693,44 @@ impl CollectiveBuilder {
         args.dst.info.datatype = datatype as ucc_datatype_t;
         args.src.info.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
         args.dst.info.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
+        let mut flags = self.flags;
+        if self.in_place {
+            flags |= ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE as u64;
+        }
+        if self.coll_type == UccCollectiveType::ScatterV {
+            // Only the root's arrays are read.
+            let null = std::ptr::null_mut();
+            let (counts, displacements) = match &mut self.src_blocks {
+                Some(blocks) => (
+                    blocks.counts.as_mut_ptr(),
+                    blocks.displacements.as_mut_ptr(),
+                ),
+                None => (null, null),
+            };
+            // Field by field, because UCC copies the padding too.
+            args.src.info_v.buffer = src;
+            args.src.info_v.counts = counts;
+            args.src.info_v.displacements = displacements;
+            args.src.info_v.datatype = datatype as ucc_datatype_t;
+            args.src.info_v.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
+            // Without these, UCC reads the arrays as 32-bit values.
+            flags |= (ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_COUNT_64BIT
+                | ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_DISPLACEMENTS_64BIT)
+                as u64;
+        }
         args.op = self
             .reduction_op
             .map(|op| op.as_raw())
             .unwrap_or(ucc_reduction_op_t_UCC_OP_SUM);
         args.root = self.root.unwrap_or(0);
         args.tag = self.tag.unwrap_or(0) as ucc_coll_id_t;
-        args.flags = self.flags;
+        args.flags = flags;
         // UCC 1.9.0 memcpys the args, then forces flags to 0 and copies them
         // back only when mask & UCC_COLL_ARGS_FIELD_FLAGS; the user tag is
         // honored only when mask & UCC_COLL_ARGS_FIELD_TAG (otherwise a
         // sequence number is substituted). Without these bits, with_inplace /
         // with_tag settings are silently stripped by ucc_collective_init.
-        if self.flags != 0 {
+        if flags != 0 {
             args.mask |= ucc_coll_args_field_UCC_COLL_ARGS_FIELD_FLAGS as u64;
         }
         if self.tag.is_some() {
@@ -640,6 +760,7 @@ pub struct UccCollective {
     coll_type: UccCollectiveType,
     team: UccTeam,
     buffers: Buffers,
+    src_blocks: Option<Blocks>,
 }
 
 impl UccCollective {
@@ -731,10 +852,11 @@ impl UccCollective {
         let status = self.raw_status();
         let request = mem::replace(&mut self.request, std::ptr::null_mut());
         let buffers = mem::take(&mut self.buffers);
+        let src_blocks = self.src_blocks.take();
         if status == ucc_status_t_UCC_INPROGRESS {
             // UCC cannot finalize a running request, and forbids destroying
             // its team.
-            mem::forget(buffers);
+            mem::forget((buffers, src_blocks));
             mem::forget(self.team.clone());
             return Err(UccStatus::from_raw(status));
         }
@@ -742,7 +864,7 @@ impl UccCollective {
         let finalized = check_status(unsafe { ucc_collective_finalize(request) });
         if status < 0 {
             // Other transfers of a failed collective may still be pending.
-            mem::forget(buffers);
+            mem::forget((buffers, src_blocks));
             return Err(UccStatus::from_raw(status));
         }
         finalized.map(|()| buffers)
@@ -1185,7 +1307,7 @@ mod tests {
                     .with_dst_ptr(null)
             }
         };
-        for ty in [Broadcast, Reduce, Gather, Scatter, FanIn, FanOut] {
+        for ty in [Broadcast, Reduce, Gather, Scatter, ScatterV, FanIn, FanOut] {
             assert_eq!(base(ty).with_root(4).check_args(0, 4), INVALID, "{ty:?}");
             // UCC truncates the root to 32 bits.
             let root = base(ty).with_root(1 << 32).check_args(0, 4);
@@ -1194,7 +1316,7 @@ mod tests {
         for ty in [Barrier, FanIn, FanOut] {
             assert_eq!(base(ty).with_count(9).check_args(0, 4), OK, "{ty:?}");
         }
-        for ty in [GatherV, ScatterV, AlltoallV] {
+        for ty in [GatherV, AlltoallV] {
             let refused = Err(UccStatus::Known(UccError::ErrNotSupported));
             assert_eq!(base(ty).check_args(0, 4), refused, "{ty:?}");
         }
@@ -1211,6 +1333,77 @@ mod tests {
         // Raw pointers carry no length, so only the counts are checked.
         assert_eq!(base(Allreduce).with_count(1 << 40).check_args(0, 4), OK);
         assert_eq!(CollectiveBuilder::new(Barrier).check_args(0, 4), OK);
+    }
+
+    #[test]
+    fn check_args_scatterv() {
+        const COUNTS: [u64; 4] = [2, 0, 3, 1];
+        const AT: [u64; 4] = [4, 9, 0, 6];
+        // 4 ranks with root 0. The last block ends at element 9.
+        let run = |counts: &[u64], at: &[u64], src_len: usize, dst_count: u64, dst_len: usize| {
+            CollectiveBuilder::new(UccCollectiveType::ScatterV)
+                .with_src(vec![0; src_len])
+                .with_src_blocks(counts.to_vec(), at.to_vec())
+                .with_dst(vec![0; dst_len])
+                .with_dst_count(dst_count)
+                .with_dtype(DataType::Int32)
+        };
+        let root = |builder: CollectiveBuilder| builder.check_args(0, 4);
+        assert_eq!(root(run(&COUNTS, &AT, 36, 2, 8)), OK);
+        assert_eq!(root(run(&COUNTS, &AT, 35, 2, 8)), INVALID, "short source");
+        assert_eq!(root(run(&COUNTS, &AT, 36, 2, 7)), INVALID, "short dest");
+        assert_eq!(root(run(&COUNTS, &AT, 36, 3, 99)), INVALID, "own count");
+        assert_eq!(root(run(&COUNTS[..3], &AT, 36, 2, 8)), INVALID, "3 counts");
+        assert_eq!(root(run(&COUNTS, &AT[..3], 36, 2, 8)), INVALID, "3 places");
+        let wraps = [2, 0, u64::MAX, 1];
+        assert_eq!(root(run(&wraps, &[4, 9, 1, 6], 36, 2, 8)), INVALID);
+        let missing = CollectiveBuilder::new(UccCollectiveType::ScatterV)
+            .with_src(vec![0; 36])
+            .with_dst(vec![0; 8]);
+        assert_eq!(root(missing), INVALID, "no blocks");
+
+        // The other ranks need only the destination, and it must be big enough.
+        let other = |len| {
+            CollectiveBuilder::new(UccCollectiveType::ScatterV)
+                .with_dst(vec![0; len])
+                .with_dst_count(3)
+                .check_args(2, 4)
+        };
+        assert_eq!(other(3), OK);
+        assert_eq!(other(2), INVALID);
+
+        // In place, the root's block stays in the source.
+        let in_place = |len| {
+            CollectiveBuilder::new(UccCollectiveType::ScatterV)
+                .with_inplace(vec![0; len])
+                .with_src_blocks(COUNTS.to_vec(), AT.to_vec())
+                .check_args(0, 4)
+        };
+        assert_eq!(in_place(9), OK);
+        assert_eq!(in_place(8), INVALID);
+    }
+
+    #[test]
+    fn scatterv_passes_its_blocks_as_64_bit_arrays() {
+        let mut builder = CollectiveBuilder::new(UccCollectiveType::ScatterV)
+            .with_src(vec![0; 3])
+            .with_dst(vec![0; 1])
+            .with_src_blocks(vec![1, 2], vec![2, 0]);
+        let args = builder.build_args();
+        let blocks = builder.src_blocks.as_ref().unwrap();
+        // SAFETY: build_args sets `info_v` for a ScatterV.
+        let src = unsafe { args.src.info_v };
+        assert_eq!(src.counts.cast_const(), blocks.counts.as_ptr());
+        assert_eq!(
+            src.displacements.cast_const(),
+            blocks.displacements.as_ptr()
+        );
+        let wide = (ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_COUNT_64BIT
+            | ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_DISPLACEMENTS_64BIT)
+            as u64;
+        assert_eq!(args.flags & wide, wide);
+        let field = ucc_coll_args_field_UCC_COLL_ARGS_FIELD_FLAGS as u64;
+        assert_ne!(args.mask & field, 0);
     }
 
     #[test]
@@ -1236,14 +1429,50 @@ mod tests {
         }
     }
 
+    /// Only the in-place setters can make a collective in place, and a separate
+    /// buffer ends it: the length of either buffer would be wrong for the other
+    /// use.
     #[test]
-    fn with_flags_keeps_the_in_place_flag() {
-        let in_place = ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE as u64;
-        let builder = CollectiveBuilder::new(UccCollectiveType::Allreduce);
-        assert_eq!(builder.with_flags(2).flags, 2);
-        let builder = CollectiveBuilder::new(UccCollectiveType::Allreduce);
-        let builder = builder.with_inplace(vec![0; 4]).with_flags(2);
-        assert_eq!(builder.flags, in_place | 2);
+    fn only_the_in_place_setters_set_the_flag() {
+        const IN_PLACE: u64 = ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_IN_PLACE as u64;
+        let base = || CollectiveBuilder::new(UccCollectiveType::Broadcast).with_count(4);
+        let flag = |mut builder: CollectiveBuilder| builder.build_args().flags & IN_PLACE;
+        let refused = Err(UccStatus::Known(UccError::ErrInvalidParam));
+
+        let buffer = || vec![0; 4];
+        assert_eq!(flag(base().with_inplace(buffer()).with_flags(2)), IN_PLACE);
+        assert_eq!(base().with_inplace(buffer()).check_args(1, 4), Ok(()));
+        let separate = || base().with_src(buffer()).with_dst(buffer());
+        assert_eq!(separate().check_args(1, 4), Ok(()));
+        let by_flag = separate().with_flags(IN_PLACE);
+        assert_eq!(by_flag.check_args(1, 4), refused);
+
+        let raw = std::ptr::NonNull::dangling().as_ptr();
+        // SAFETY: nothing is posted.
+        let replaced = unsafe {
+            [
+                base().with_inplace(buffer()).with_dst(buffer()),
+                base().with_inplace(buffer()).with_dst_ptr(raw),
+                base().with_inplace_ptr(raw).with_dst(buffer()),
+                base().with_inplace_ptr(raw).with_dst_ptr(raw),
+            ]
+        };
+        for builder in replaced {
+            // A broadcast needs a source, and there is none any more.
+            assert_eq!(builder.check_args(1, 4), refused);
+            assert_eq!(flag(builder), 0);
+        }
+        // SAFETY: nothing is posted.
+        let sources = unsafe {
+            [
+                base().with_inplace(buffer()).with_src(buffer()),
+                base().with_inplace_ptr(raw).with_src_ptr(raw),
+            ]
+        };
+        for builder in sources {
+            assert!(builder.dst.is_none());
+            assert_eq!(flag(builder), 0);
+        }
     }
 
     #[test]

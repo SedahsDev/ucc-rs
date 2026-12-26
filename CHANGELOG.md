@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Breaking Changes
+- `CollectiveBuilder::with_flags` no longer takes the in-place flag; use `with_inplace`. Setting a separate source or destination after `with_inplace` ends the in-place use.
 - The `event_engine` module and `UccCollective::triggered_post` are removed. They could not work: nothing public created the event that `triggered_post` needs. On the CPU engine, UCC 1.9.0 also starts a triggered collective at once, even if the event never arrives.
 - `UccLib::finalize`, `UccTeam::destroy`, `UccLibMulti::finalize`, `UccContextMulti::destroy` and `UccTeamMulti::destroy` take `self`, so a released handle can no longer be used. Before, using a `UccLib` or `UccTeam` after releasing it, for example with `UccContext::new(lib)` or `team.size()`, crashed from safe code. `UccContextMulti::destroy` now returns UCC's status. `UccTeamMulti::destroy` returns UCC's status instead of always `ErrTimedOut`.
 - `UccTeam::destroy` returns `ErrInvalidParam` if other clones of the team exist, as `UccLib::finalize` does. It used to return `Ok(())` without destroying the team.
@@ -29,6 +30,8 @@
 - `handle()` on `UccLibConfig`, `UccLib`, `UccContext`, `UccTeam`, and `UccMemHandle` is now `pub(crate)` (`UccMemHandle::handle` is test-only); the bindgen handle types (`ucc_lib_h`, `ucc_lib_config_h`, `ucc_context_h`, `ucc_team_h`, `ucc_mem_map_mem_h`) no longer appear in public signatures.
 
 ### Features
+- `CollectiveBuilder` supports ScatterV: `with_src_blocks` sets the block for each rank. UCC 1.9.0 has no Scatter on host memory, so this is the way to scatter there.
+- `CollectiveBuilder::with_inplace_ptr` sets the in-place buffer as a raw pointer.
 - `UccTeamMulti::init` and `init_and_post` run collectives, so a team can now be used from several threads. They return `UccCollectiveMulti`, which borrows the team. `UccTeamMulti` also has `progress`, `size` and `ep`.
 - `UccContext::destroy` destroys the context and reports UCC's status.
 - `UccLibAttrField::bits` gives the mask for one field, for `UccLib::get_attr`.
