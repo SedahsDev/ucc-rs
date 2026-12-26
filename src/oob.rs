@@ -75,7 +75,8 @@ unsafe extern "C" fn allgather(
 ) -> ucc_status_t {
     let state = &*(info as *const State);
     // UCC leaves some of these bytes uninitialized, so they cannot be borrowed
-    // as a slice. A volatile read gives each of them some fixed value.
+    // as a slice. Volatile reads load whatever is there. The compiler could
+    // treat the result of a plain read or `memcpy` as undefined.
     let send = send as *const u8;
     let send: Vec<u8> = (0..len).map(|i| send.add(i).read_volatile()).collect();
     // A failure is reported by `req_test`, never here: if this call fails, UCC
