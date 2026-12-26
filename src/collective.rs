@@ -14,22 +14,22 @@ use crate::bindings::{
     ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_PERSISTENT,
     ucc_coll_args_hints_t_UCC_COLL_ARGS_HINT_OPTIMIZE_LATENCY,
     ucc_coll_args_hints_t_UCC_COLL_ARGS_HINT_OPTIMIZE_OVERLAP_CPU,
-    ucc_coll_args_hints_t_UCC_COLL_ARGS_HINT_OPTIMIZE_OVERLAP_GPU, ucc_coll_buffer_info_v,
-    ucc_coll_callback, ucc_coll_id_t, ucc_coll_req_h, ucc_coll_type_t,
-    ucc_coll_type_t_UCC_COLL_TYPE_ALLGATHER, ucc_coll_type_t_UCC_COLL_TYPE_ALLREDUCE,
-    ucc_coll_type_t_UCC_COLL_TYPE_ALLTOALL, ucc_coll_type_t_UCC_COLL_TYPE_ALLTOALLV,
-    ucc_coll_type_t_UCC_COLL_TYPE_BARRIER, ucc_coll_type_t_UCC_COLL_TYPE_BCAST,
-    ucc_coll_type_t_UCC_COLL_TYPE_FANIN, ucc_coll_type_t_UCC_COLL_TYPE_FANOUT,
-    ucc_coll_type_t_UCC_COLL_TYPE_GATHER, ucc_coll_type_t_UCC_COLL_TYPE_GATHERV,
-    ucc_coll_type_t_UCC_COLL_TYPE_REDUCE, ucc_coll_type_t_UCC_COLL_TYPE_REDUCE_SCATTER,
-    ucc_coll_type_t_UCC_COLL_TYPE_SCATTER, ucc_coll_type_t_UCC_COLL_TYPE_SCATTERV,
-    ucc_collective_finalize, ucc_collective_init, ucc_collective_post, ucc_datatype_t,
-    ucc_dt_type_t_UCC_DATATYPE_PREDEFINED, ucc_dt_type_t_UCC_DATATYPE_SHIFT,
-    ucc_error_type_t_UCC_ERR_TYPE_LOCAL, ucc_memory_type_UCC_MEMORY_TYPE_HOST, ucc_reduction_op_t,
-    ucc_reduction_op_t_UCC_OP_BAND, ucc_reduction_op_t_UCC_OP_BOR, ucc_reduction_op_t_UCC_OP_BXOR,
-    ucc_reduction_op_t_UCC_OP_LAND, ucc_reduction_op_t_UCC_OP_LOR, ucc_reduction_op_t_UCC_OP_LXOR,
-    ucc_reduction_op_t_UCC_OP_MAX, ucc_reduction_op_t_UCC_OP_MIN, ucc_reduction_op_t_UCC_OP_PROD,
-    ucc_reduction_op_t_UCC_OP_SUM, ucc_status_t, ucc_status_t_UCC_INPROGRESS, ucc_status_t_UCC_OK,
+    ucc_coll_args_hints_t_UCC_COLL_ARGS_HINT_OPTIMIZE_OVERLAP_GPU, ucc_coll_callback,
+    ucc_coll_id_t, ucc_coll_req_h, ucc_coll_type_t, ucc_coll_type_t_UCC_COLL_TYPE_ALLGATHER,
+    ucc_coll_type_t_UCC_COLL_TYPE_ALLREDUCE, ucc_coll_type_t_UCC_COLL_TYPE_ALLTOALL,
+    ucc_coll_type_t_UCC_COLL_TYPE_ALLTOALLV, ucc_coll_type_t_UCC_COLL_TYPE_BARRIER,
+    ucc_coll_type_t_UCC_COLL_TYPE_BCAST, ucc_coll_type_t_UCC_COLL_TYPE_FANIN,
+    ucc_coll_type_t_UCC_COLL_TYPE_FANOUT, ucc_coll_type_t_UCC_COLL_TYPE_GATHER,
+    ucc_coll_type_t_UCC_COLL_TYPE_GATHERV, ucc_coll_type_t_UCC_COLL_TYPE_REDUCE,
+    ucc_coll_type_t_UCC_COLL_TYPE_REDUCE_SCATTER, ucc_coll_type_t_UCC_COLL_TYPE_SCATTER,
+    ucc_coll_type_t_UCC_COLL_TYPE_SCATTERV, ucc_collective_finalize, ucc_collective_init,
+    ucc_collective_post, ucc_datatype_t, ucc_dt_type_t_UCC_DATATYPE_PREDEFINED,
+    ucc_dt_type_t_UCC_DATATYPE_SHIFT, ucc_error_type_t_UCC_ERR_TYPE_LOCAL,
+    ucc_memory_type_UCC_MEMORY_TYPE_HOST, ucc_reduction_op_t, ucc_reduction_op_t_UCC_OP_BAND,
+    ucc_reduction_op_t_UCC_OP_BOR, ucc_reduction_op_t_UCC_OP_BXOR, ucc_reduction_op_t_UCC_OP_LAND,
+    ucc_reduction_op_t_UCC_OP_LOR, ucc_reduction_op_t_UCC_OP_LXOR, ucc_reduction_op_t_UCC_OP_MAX,
+    ucc_reduction_op_t_UCC_OP_MIN, ucc_reduction_op_t_UCC_OP_PROD, ucc_reduction_op_t_UCC_OP_SUM,
+    ucc_status_t, ucc_status_t_UCC_INPROGRESS, ucc_status_t_UCC_OK,
     ucc_status_t_UCC_OPERATION_INITIALIZED,
 };
 use crate::status::{check_status, UccError, UccStatus};
@@ -263,7 +263,7 @@ impl DataType {
 /// | Broadcast | elements | ignored |
 /// | Allgather, Gather | elements per rank | `n` times the source |
 /// | ReduceScatter, Scatter | `n` times the destination | elements per rank |
-/// | ScatterV | ignored, see [`with_src_blocks`](Self::with_src_blocks) | elements for this rank |
+/// | ScatterV | not used, see [`with_src_blocks`](Self::with_src_blocks) | elements for this rank |
 /// | Alltoall | elements for all ranks, a multiple of `n` | same as source |
 /// | Barrier, FanIn, FanOut | ignored | ignored |
 ///
@@ -424,9 +424,11 @@ impl CollectiveBuilder {
     ///
     /// # Safety
     /// `src` must point to a valid host buffer that nothing else uses until the
-    /// collective completes, even if it is dropped earlier. Its length is not checked: it must hold
-    /// the elements given by [`Self::with_count`].
-    /// It must also be writable for a broadcast on a rank other than the root.
+    /// collective completes, even if it is dropped earlier. It must also be
+    /// writable for a broadcast on a rank other than the root.
+    ///
+    /// Its length is not checked. It must hold [`Self::with_count`] elements, or
+    /// on the root of a ScatterV every block of [`Self::with_src_blocks`].
     pub unsafe fn with_src_ptr(mut self, src: *mut std::os::raw::c_void) -> Self {
         self.src = Some(Buffer::Raw(src));
         self
@@ -435,9 +437,11 @@ impl CollectiveBuilder {
     /// Set a raw destination pointer (advanced).
     ///
     /// # Safety
-    /// `dst` must point to a valid host buffer that nothing else uses until the
-    /// collective completes, even if it is dropped earlier. Its length is not checked: it must hold
-    /// the elements given by [`Self::with_dst_count`].
+    /// `dst` must point to a valid, writable host buffer that nothing else uses
+    /// until the collective completes, even if it is dropped earlier.
+    ///
+    /// Its length is not checked. It must hold [`Self::with_dst_count`]
+    /// elements.
     pub unsafe fn with_dst_ptr(mut self, dst: *mut std::os::raw::c_void) -> Self {
         self.dst = Some(Buffer::Raw(dst));
         self
@@ -447,7 +451,13 @@ impl CollectiveBuilder {
     /// (advanced).
     ///
     /// # Safety
-    /// As for [`Self::with_dst_ptr`].
+    /// `buf` must point to a valid host buffer, initialized and writable, that
+    /// nothing else uses until the collective completes, even if it is dropped
+    /// earlier.
+    ///
+    /// Its length is not checked. It must hold [`Self::with_count`] elements and
+    /// [`Self::with_dst_count`] elements, whichever is more, and on the root of a
+    /// ScatterV also every block of [`Self::with_src_blocks`].
     pub unsafe fn with_inplace_ptr(mut self, buf: *mut std::os::raw::c_void) -> Self {
         self.src = None;
         self.dst = Some(Buffer::Raw(buf));
@@ -460,7 +470,11 @@ impl CollectiveBuilder {
     /// Rank `r` receives `counts[r]` elements, starting at element
     /// `displacements[r]`. Only the root needs this. [`Self::init`] refuses it
     /// unless both have one entry per rank, every block lies inside the source
-    /// buffer, and the root's own count equals its [`Self::with_dst_count`].
+    /// buffer, and, if not in place, the root's own count equals its
+    /// [`Self::with_dst_count`].
+    ///
+    /// The [`Self::with_dst_count`] of every other rank must equal its count here.
+    /// That is not checked, and the collective can hang if they differ.
     pub fn with_src_blocks(mut self, counts: Vec<u64>, displacements: Vec<u64>) -> Self {
         self.src_blocks = Some(Blocks {
             counts,
@@ -674,13 +688,12 @@ impl CollectiveBuilder {
                 ),
                 None => (null, null),
             };
-            args.src.info_v = ucc_coll_buffer_info_v {
-                buffer: src,
-                counts,
-                displacements,
-                datatype: datatype as ucc_datatype_t,
-                mem_type: ucc_memory_type_UCC_MEMORY_TYPE_HOST,
-            };
+            // Field by field, because UCC copies the padding too.
+            args.src.info_v.buffer = src;
+            args.src.info_v.counts = counts;
+            args.src.info_v.displacements = displacements;
+            args.src.info_v.datatype = datatype as ucc_datatype_t;
+            args.src.info_v.mem_type = ucc_memory_type_UCC_MEMORY_TYPE_HOST;
             // Without these, UCC reads the arrays as 32-bit values.
             flags |= (ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_COUNT_64BIT
                 | ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_DISPLACEMENTS_64BIT)
