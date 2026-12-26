@@ -21,7 +21,6 @@
 //! * [`team`] — Create and manage teams of processes (`UccTeam`).
 //! * [`collective`] — Run collective operations (barrier, bcast, allreduce, etc.).
 //! * [`memory`] — Map host memory for use in collectives (`UccMemHandle`).
-//! * [`event_engine`] — Event-driven execution engine for triggered collectives.
 //! * [`status`] — Status codes and error handling (`UccError`, `UccStatus`).
 
 // Auto-generated FFI bindings from ucc.h (#26, #33): build.rs ALWAYS writes
@@ -65,7 +64,6 @@ pub const BINDINGS_UCC_VERSION: &str = env!("UCC_BINDINGS_VERSION");
 // Core modules
 pub mod collective;
 pub mod context;
-pub mod event_engine;
 pub mod lib_init;
 pub mod memory;
 mod oob;

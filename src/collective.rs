@@ -23,13 +23,13 @@ use crate::bindings::{
     ucc_coll_type_t_UCC_COLL_TYPE_GATHERV, ucc_coll_type_t_UCC_COLL_TYPE_REDUCE,
     ucc_coll_type_t_UCC_COLL_TYPE_REDUCE_SCATTER, ucc_coll_type_t_UCC_COLL_TYPE_SCATTER,
     ucc_coll_type_t_UCC_COLL_TYPE_SCATTERV, ucc_collective_finalize, ucc_collective_init,
-    ucc_collective_post, ucc_collective_triggered_post, ucc_datatype_t,
-    ucc_dt_type_t_UCC_DATATYPE_PREDEFINED, ucc_dt_type_t_UCC_DATATYPE_SHIFT,
-    ucc_error_type_t_UCC_ERR_TYPE_LOCAL, ucc_memory_type_UCC_MEMORY_TYPE_HOST, ucc_reduction_op_t,
-    ucc_reduction_op_t_UCC_OP_BAND, ucc_reduction_op_t_UCC_OP_BOR, ucc_reduction_op_t_UCC_OP_BXOR,
-    ucc_reduction_op_t_UCC_OP_LAND, ucc_reduction_op_t_UCC_OP_LOR, ucc_reduction_op_t_UCC_OP_LXOR,
-    ucc_reduction_op_t_UCC_OP_MAX, ucc_reduction_op_t_UCC_OP_MIN, ucc_reduction_op_t_UCC_OP_PROD,
-    ucc_reduction_op_t_UCC_OP_SUM, ucc_status_t, ucc_status_t_UCC_INPROGRESS, ucc_status_t_UCC_OK,
+    ucc_collective_post, ucc_datatype_t, ucc_dt_type_t_UCC_DATATYPE_PREDEFINED,
+    ucc_dt_type_t_UCC_DATATYPE_SHIFT, ucc_error_type_t_UCC_ERR_TYPE_LOCAL,
+    ucc_memory_type_UCC_MEMORY_TYPE_HOST, ucc_reduction_op_t, ucc_reduction_op_t_UCC_OP_BAND,
+    ucc_reduction_op_t_UCC_OP_BOR, ucc_reduction_op_t_UCC_OP_BXOR, ucc_reduction_op_t_UCC_OP_LAND,
+    ucc_reduction_op_t_UCC_OP_LOR, ucc_reduction_op_t_UCC_OP_LXOR, ucc_reduction_op_t_UCC_OP_MAX,
+    ucc_reduction_op_t_UCC_OP_MIN, ucc_reduction_op_t_UCC_OP_PROD, ucc_reduction_op_t_UCC_OP_SUM,
+    ucc_status_t, ucc_status_t_UCC_INPROGRESS, ucc_status_t_UCC_OK,
     ucc_status_t_UCC_OPERATION_INITIALIZED,
 };
 use crate::status::{check_status, UccError, UccStatus};
@@ -700,29 +700,6 @@ impl UccCollective {
             // Safety: self.request is a valid collective request handle from ucc_collective_init.
             ucc_collective_post(self.request)
         };
-        check_status(status)
-    }
-
-    /// Triggered post — post the collective with an execution engine event.
-    ///
-    /// Posts the collective operation to be triggered by the specified
-    /// event from the execution engine. The collective will execute
-    /// when the event is signaled.
-    ///
-    /// # Safety
-    ///
-    /// The `ee` and `event` must be valid and obtained from the execution engine
-    /// (e.g., via `UccExecutionEngine::wait_event()`). The event must remain
-    /// valid for the duration of the triggered post call.
-    ///
-    /// Until the event fires, UCC reports the collective as not posted. Do not
-    /// drop or finalize it, or call [`Self::buffers_mut`], before it completes.
-    pub unsafe fn triggered_post(
-        &self,
-        ee: &crate::event_engine::UccExecutionEngine,
-        event: &crate::event_engine::UccEvent,
-    ) -> Result<(), UccStatus> {
-        let status = ucc_collective_triggered_post(ee.as_raw(), event.as_raw());
         check_status(status)
     }
 
