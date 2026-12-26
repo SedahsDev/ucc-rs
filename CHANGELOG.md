@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Breaking Changes
+- The `event_engine` module and `UccCollective::triggered_post` are removed. They could not work: nothing public created the event that `triggered_post` needs. On the CPU engine, UCC 1.9.0 also starts a triggered collective at once, even if the event never arrives.
 - `UccLib::finalize`, `UccTeam::destroy`, `UccLibMulti::finalize`, `UccContextMulti::destroy` and `UccTeamMulti::destroy` take `self`, so a released handle can no longer be used. Before, using a `UccLib` or `UccTeam` after releasing it, for example with `UccContext::new(lib)` or `team.size()`, crashed from safe code. `UccContextMulti::destroy` now returns UCC's status. `UccTeamMulti::destroy` returns UCC's status instead of always `ErrTimedOut`.
 - `UccTeam::destroy` returns `ErrInvalidParam` if other clones of the team exist, as `UccLib::finalize` does. It used to return `Ok(())` without destroying the team.
 - Collectives own their buffers. `CollectiveBuilder::with_src`, `with_dst` and `with_inplace` and the `UccTeam` collectives take `Vec<u8>` instead of slices, and `UccCollective::finalize` returns them as `Buffers`. Before, safe code could drop, forget or finalize a running collective and reuse its buffer while UCC still wrote to it. An abandoned or failed collective now leaks its buffers.
@@ -15,11 +16,7 @@
 - `UccContextParams` no longer exposes `inner_mut()`; use typed setters instead (#36).
 - `UccContextAttrs` exposes native attribute values through typed getters, including `context_type()` (#36).
 - `UccContextConfig::handle()` is now `pub(crate)`; the `bindings` module is now `pub(crate)`, so bindgen types are no longer reachable from downstream crates (#36).
-- `UccExecutionEngineParams` no longer exposes `inner_mut()`; use `with_type(UccEeType)` and `with_context(ptr, size)` instead of modifying raw `ucc_ee_params` fields (#32).
-- `UccEeType` is the native enum replacing `ucc_ee_type_t` (#32).
-- `UccEvent` replaces raw `ucc_ev_t` in public signatures; `as_ptr()`, `as_raw()`, and `from_raw()` are now `pub(crate)` (#32).
-- `UccExecutionEngine::{handle, as_raw}()` and the raw-event setters `set_event_raw`/`ack_event_raw` are now `pub(crate)`, so raw execution-engine handles and events no longer appear in public signatures (#32).
-- Wrap collective.rs FFI types: `UccEvent` and `UccExecutionEngine` replace raw `ucc_ev_t`/`ucc_ee_h` in `Collective::triggered_post()` signatures; `as_raw()` on `UccCollectiveType`, `UccReductionOp`, `DataType` is `pub(crate)`; `UccCollective::request()` is removed (#38)
+- Wrap collective.rs FFI types: `as_raw()` on `UccCollectiveType`, `UccReductionOp`, `DataType` is `pub(crate)`; `UccCollective::request()` is removed (#38)
 - `UccPostOrdering` is the native enum replacing `ucc_post_ordering_t` in public signatures.
 - `UccTeamParams` replaces raw team parameters in public signatures; `inner_mut()` is removed in favor of typed setters.
 - `UccTeamAttrs` replaces raw team attributes returned by `UccTeam::get_attr()` and provides typed getters.
@@ -69,7 +66,6 @@
 - fix(#17): correct UCC status classification in collective `test()` and the status helpers (`UCC_INPROGRESS`/`UCC_OPERATION_INITIALIZED` = in progress, negative = error, `UCC_ERR_NO_MESSAGE` no longer special-cased) and finalize completed-or-errored requests on drop instead of leaking them
 - Migration: Replace `ucc_thread_mode_t_UCC_THREAD_SINGLE` with `UccThreadMode::Single`, `ucc_coll_sync_type_t_UCC_SYNC_COLLECTIVES` with `UccSyncType::Collectives`
 - Migration: Replace `ucc_coll_sync_type_t_UCC_SYNC_COLLECTIVES` with `UccSyncType::Collectives`, `ucc_post_ordering_t` with `UccPostOrdering::Unordered`/`Ordered`/`Relaxed`, use `params.with_*()` setters instead of `inner_mut().field = value`
-- Migration: Replace `triggered_post(ee_handle, event_ptr)` with `triggered_post(&ee, &event)` using native `UccExecutionEngine` and `UccEvent` types
 - Require bindgen 0.72.1. With libclang 22, older bindgen emits an opaque `ucc_coll_req` (`_address: u8`, no `status`), so `UCC_GENERATE_BINDINGS=1` failed to compile. The committed bindings are unchanged.
 
 ### Migration
@@ -77,11 +73,7 @@
 - Read library, context, and team attributes through `UccLibAttrs`, `UccContextAttrs`, and `UccTeamAttrs` typed getters; `UccTeam::get_attr()` now returns `UccTeamAttrs`
 - Replace `ucc_thread_mode_t_UCC_THREAD_SINGLE` with `UccThreadMode::Single` and `ucc_coll_sync_type_t_UCC_SYNC_COLLECTIVES` with `UccSyncType::Collectives`
 - Replace raw `ucc_post_ordering_t` values with `UccPostOrdering::Unordered`, `UccPostOrdering::Ordered`, or `UccPostOrdering::Relaxed`
-- Replace `triggered_post(ee_handle, event_ptr)` with `triggered_post(&ee, &event)`, using `UccExecutionEngine` and `UccEvent` rather than raw handles or event pointers
 - Callers of resource `handle()`, collective `request()`, or enum `as_raw()` methods must use the native wrapper API instead; these raw accessors are now internal
-- Replace `params.inner_mut().ee_type = ucc_ee_type_UCC_EE_CPU_THREAD` with `params.with_type(UccEeType::CpuThread)`
-- Replace `params.inner_mut().ee_context = ...` with `params.with_context(ptr, size)`
-- Raw execution engine handle access via `handle()` is now internal; use EE methods directly
 - Replace `ucc_context_type_t_UCC_CONTEXT_EXCLUSIVE` with `UccContextType::Exclusive` and `ucc_context_type_t_UCC_CONTEXT_SHARED` with `UccContextType::Shared`
 - Replace OOB callbacks with one Rust function, passed to `with_oob`. For a blocking exchange, return `std::future::ready(result)`
 - Bindgen types are no longer re-exported: `ucc::bindings` is `pub(crate)`, so downstream crates must use the native wrappers

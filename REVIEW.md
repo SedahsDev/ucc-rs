@@ -28,14 +28,13 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 - `src/typestate.rs` — `UccLibMulti`, `UccContextMulti`, `UccTeamMulti`, for use from several threads (see `docs/TYPESTATE.md`)
 - `src/memory.rs` — `UccMemHandle` for memory registration
 - `src/status.rs` — `UccError`/`UccStatus` two-tier status system
-- `src/event_engine.rs` — Event-driven execution engine for triggered collectives
 - `src/bindings.rs` — Auto-generated FFI bindings from `ucc.h`
 - `build.rs` — Uses the committed bindings; runs bindgen only on request
 - `Cargo.toml` — Package manifest
 
 ### Strengths
 
-1. **Consistent patterns across modules** — The `lib`/`context`/`team` handles follow the same RAII + Arc-clone pattern (the execution engine is still Rc). This consistency makes the API predictable and easy to learn.
+1. **Consistent patterns across modules** — The `lib`/`context`/`team` handles follow the same RAII + Arc-clone pattern. This consistency makes the API predictable and easy to learn.
 2. **Comprehensive status system** — `status.rs` is the best-implemented module: exhaustive `UccError` enum, `UccStatus` supertype with `Unknown` variant, `check_status` helper, `From` impls, `Display`, `Error` trait, and 20+ unit tests. This is a model for error handling in FFI bindings.
 3. **Rich test coverage** — `context.rs` has 12+ integration tests covering create, drop, clone, config read/modify, attribute queries, and progress. `status.rs` has 20+ unit tests. `memory.rs` has 4 integration tests.
 4. **Builder pattern for collectives** — `CollectiveBuilder` provides ergonomic, chainable API for constructing collective operations.
@@ -77,7 +76,6 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 ### Concerns
 
 1. **`UccContext::with_params` drops config before context is fully created** — The `UccContextConfig` is created, used in `ucc_context_create`, then dropped. If `ucc_context_create` fails, the config is still properly dropped, so this is correct. But the comment "config is dropped here" could be clearer about the error path.
-2. **`event_engine.rs` not reviewed in detail** — The event engine module was not fully read. Ensure it follows the same safety patterns as the rest of the codebase.
 
 ---
 
@@ -121,10 +119,6 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 4. **`static_assertions` for trait bounds** — Compile-time verification of `Clone`, `Send`, `Sync` traits
 5. **`#[ignore]` for version-dependent tests** — Tests that fail on specific UCC versions are properly marked
 
-### Concerns
-
-1. **No tests of triggered collectives** — The tests in `event_engine.rs` do not run any
-
 ---
 
 ## Build System
@@ -156,6 +150,5 @@ ucc-rs provides safe Rust wrappers around the UCC C API for collective communica
 
 ## Open Recommendations
 
-1. **Test triggered collectives** — Cover `event_engine.rs` and `UccCollective::triggered_post`
-2. **Split `team.rs`** — Separate collective convenience methods into `team_collective.rs`
-3. **Consider `pkg-config` integration** — For automatic UCC discovery
+1. **Split `team.rs`** — Separate collective convenience methods into `team_collective.rs`
+2. **Consider `pkg-config` integration** — For automatic UCC discovery
