@@ -70,7 +70,8 @@ fn main() {
     let lib = UccLib::init().unwrap();
     let ctx = UccContext::new(lib).unwrap();
     let team = UccTeam::new(ctx.clone()).unwrap();
-    // Multi-process barrier often needs prterun + OOB; see REVIEW.md
+    // With a context like this one, a team of several processes also needs
+    // `UccTeamParams::with_oob`.
     let _ = team;
 }
 ```
@@ -79,6 +80,7 @@ fn main() {
 
 - A collective owns its buffers while UCC uses them. `finalize()` returns them.
 - Dropping a collective that is still running leaks it, its buffers and its team. Poll `test()` until it completes.
+- To use UCC from several threads, start from `UccLibMulti`. See [`docs/TYPESTATE.md`](./docs/TYPESTATE.md).
 
 ## Polling for collective completion
 

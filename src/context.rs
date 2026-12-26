@@ -141,12 +141,8 @@ impl Drop for UccContextConfig {
 
 /// Internal shared state for UccContext — Arc-backed so clones share the
 /// same C handle and `ucc_context_destroy` is called exactly once.
-/// UCC thread mode is library-wide (SINGLE/FUNNELED/MULTIPLE), not per-handle:
-/// under MULTIPLE any thread may invoke UCC operations. A blanket `Send + Sync`
-/// is deliberately NOT added — `Arc<T>` is `Send` only when `T: Send + Sync`, and
-/// `Sync` on `UccTeam` would assert concurrent `&UccTeam` use is safe, which UCC
-/// forbids (no concurrent collectives on one team). Shareability is deferred
-/// behind a typestate (issue #70).
+/// It is neither `Send` nor `Sync`, because the library may be single-threaded.
+/// See `docs/TYPESTATE.md`.
 struct UccContextInner {
     handle: ucc_context_h,
     _lib: UccLib,
@@ -201,8 +197,7 @@ impl UccContext {
     /// Create a new context with custom parameters.
     #[must_use = "Result should be checked"]
     #[allow(clippy::arc_with_non_send_sync)]
-    // Arc is only the refcount here; the handles stay !Send/!Sync (raw C
-    // pointers) and Send/Sync is gated on issue #70 (typestate follow-up).
+    // `Arc` because the Multi types move this handle between threads.
     pub fn with_params(lib: UccLib, ctx_params: UccContextParams) -> Result<Self, UccStatus> {
         // Must create a context config before creating the context.
         // ucc_context_create dereferences the config pointer internally,
@@ -548,8 +543,7 @@ mod tests {
 
     #[test]
     fn test_ucc_context_trait_bounds() {
-        // UccContext is Clone but currently !Send/!Sync — raw FFI handles;
-        // Send/Sync deferred behind a typestate (issue #70).
+        // `typestate.rs` asserts that it is neither `Send` nor `Sync`.
         assert_impl_all!(UccContext: Clone);
     }
 

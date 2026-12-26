@@ -168,12 +168,8 @@ impl Drop for UccLibConfig {
 
 /// Internal shared state for UccLib — Arc-backed so clones share the
 /// same C handle and `ucc_finalize` is called exactly once.
-/// UCC thread mode is library-wide (SINGLE/FUNNELED/MULTIPLE), not per-handle:
-/// under MULTIPLE any thread may invoke UCC operations. A blanket `Send + Sync`
-/// is deliberately NOT added — `Arc<T>` is `Send` only when `T: Send + Sync`, and
-/// `Sync` on `UccTeam` would assert concurrent `&UccTeam` use is safe, which UCC
-/// forbids (no concurrent collectives on one team). Shareability is deferred
-/// behind a typestate (issue #70).
+/// It is neither `Send` nor `Sync`, because the library may be single-threaded.
+/// See `docs/TYPESTATE.md`.
 struct UccLibInner {
     handle: ucc_lib_h,
 }
@@ -225,8 +221,7 @@ impl UccLib {
     /// Initialize the UCC library with custom parameters.
     #[must_use = "Result should be checked"]
     #[allow(clippy::arc_with_non_send_sync)]
-    // Arc is only the refcount here; the handles stay !Send/!Sync (raw C
-    // pointers) and Send/Sync is gated on issue #70 (typestate follow-up).
+    // `Arc` because `UccLibMulti` shares this handle between threads.
     pub fn with_params(lib_params: UccLibParams) -> Result<Self, UccStatus> {
         // Must create a config handle before initializing the library.
         // ucc_init_version dereferences the config pointer internally,
@@ -557,9 +552,7 @@ mod tests {
 
     #[test]
     fn test_ucc_lib_clone_trait() {
-        // UccLib is Clone but currently !Send/!Sync — raw FFI handle (*mut ucc_lib_info).
-        // UCC thread mode is library-wide (not a per-handle "thread-local" rule);
-        // Send/Sync deferred behind a typestate (issue #70).
+        // `typestate.rs` asserts that it is neither `Send` nor `Sync`.
         assert_impl_all!(UccLib: Clone);
     }
 
