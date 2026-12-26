@@ -29,6 +29,8 @@
 - `handle()` on `UccLibConfig`, `UccLib`, `UccContext`, `UccTeam`, and `UccMemHandle` is now `pub(crate)` (`UccMemHandle::handle` is test-only); the bindgen handle types (`ucc_lib_h`, `ucc_lib_config_h`, `ucc_context_h`, `ucc_team_h`, `ucc_mem_map_mem_h`) no longer appear in public signatures.
 
 ### Features
+- `CollectiveBuilder` supports ScatterV: `with_src_blocks` sets the block for each rank. UCC 1.9.0 has no Scatter on host memory, so this is the way to scatter there.
+- `CollectiveBuilder::with_inplace_ptr` sets the in-place buffer as a raw pointer.
 - `UccTeamMulti::init` and `init_and_post` run collectives, so a team can now be used from several threads. They return `UccCollectiveMulti`, which borrows the team. `UccTeamMulti` also has `progress`, `size` and `ep`.
 - `UccContext::destroy` destroys the context and reports UCC's status.
 - `UccLibAttrField::bits` gives the mask for one field, for `UccLib::get_attr`.

@@ -463,6 +463,59 @@ fn builder_collectives(ctx: &UccContext, team: &UccTeam, me: i32, n: i32) {
         .with_dst_count(1));
     assert_eq!(ints(&recv), [10 * rank_sum + n * me]);
 
+    // ScatterV: rank `r` gets `r + 1` elements, and the blocks lie in reverse
+    // rank order with a gap of one element after each.
+    let counts: Vec<u64> = (1..=size).collect();
+    let mut at = vec![0; n as usize];
+    let mut end = 0;
+    for r in (0..n as usize).rev() {
+        at[r] = end;
+        end += counts[r] + 1;
+    }
+    let mut source = vec![-1; end as usize];
+    for r in 0..n as usize {
+        for k in 0..counts[r] as usize {
+            source[at[r] as usize + k] = 100 * r as i32 + k as i32;
+        }
+    }
+    let mine: Vec<i32> = (0..=me).map(|k| 100 * me + k).collect();
+    let scatterv = || new(UccCollectiveType::ScatterV).with_dst_count(me as u64 + 1);
+    let with_blocks = |builder: CollectiveBuilder| {
+        if is_root {
+            builder.with_src_blocks(counts.clone(), at.clone())
+        } else {
+            builder
+        }
+    };
+    let mut builder = with_blocks(scatterv()).with_dst(vec![0; 4 * mine.len()]);
+    if is_root {
+        builder = builder.with_src(bytes(&source));
+    }
+    assert_eq!(ints(&run(builder)), mine);
+    // In place on the root, whose source stays as it is.
+    let builder = with_blocks(scatterv());
+    let got = run(if is_root {
+        builder.with_inplace(bytes(&source))
+    } else {
+        builder.with_dst(vec![0; 4 * mine.len()])
+    });
+    assert_eq!(ints(&got), if is_root { &source } else { &mine }[..]);
+
+    // Raw pointers: a reduce that is in place on the root only.
+    let mut value = [me];
+    let pointer = value.as_mut_ptr().cast();
+    let reduce = new(UccCollectiveType::Reduce).with_count(1);
+    // SAFETY: `value` holds the one element and is not used until the reduce
+    // completes in `run`.
+    run(unsafe {
+        if is_root {
+            reduce.with_inplace_ptr(pointer)
+        } else {
+            reduce.with_src_ptr(pointer)
+        }
+    });
+    assert_eq!(value, [if is_root { rank_sum } else { me }]);
+
     // A persistent collective runs again on each post.
     let persistent = crate::bindings::ucc_coll_args_flags_t_UCC_COLL_ARGS_FLAG_PERSISTENT;
     let mut collective = new(UccCollectiveType::Allreduce)
